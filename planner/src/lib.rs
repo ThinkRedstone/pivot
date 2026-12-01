@@ -175,6 +175,18 @@ pub enum Error {
     Catalog(#[from] catalog::Error),
     #[error("Invalid table-function registry: {0}")]
     TableFunctionRegistry(String),
+    #[error(transparent)]
+    ColumnType(#[from] types::Error),
+}
+
+/// What a statement takes and returns, known from binding it alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementDescription {
+    /// The type of each `$1..$n` placeholder, in placeholder order.
+    pub parameter_types: Vec<BoundLogicalType>,
+    /// The columns the statement returns, in result order; names can repeat
+    /// (`SELECT a, a`). `None` for a statement that returns no rows.
+    pub columns: Option<Vec<catalog::Column>>,
 }
 
 impl From<duckdb_planner::BridgeError> for Error {
@@ -251,17 +263,45 @@ impl Planner {
         self.plan_with_parameters(query, Vec::new(), transaction)
     }
 
-    /// The type each of the statement's `$1..$n` placeholders takes from the
-    /// context it appears in, in placeholder order, resolving tables through
-    /// `transaction`. A placeholder no context gives a type to (e.g.
-    /// `SELECT $1`) is `UNKNOWN`.
-    pub fn infer_parameter_types(
+    /// Bind a SQL statement without planning it, resolving tables through
+    /// `transaction`, and report the type of each of its `$1..$n`
+    /// placeholders and the columns it returns.
+    ///
+    /// `hints` types some placeholders up front by position; the rest take
+    /// the type their context gives them, or VARCHAR where none does (e.g.
+    /// `SELECT $1`). The statement is bound with the hinted types, so a hint
+    /// no function accepts (e.g. `lower($1)` with a DATE) is an error; a
+    /// comparison accepts any hint, casting it when the statement runs.
+    pub fn describe(
         &mut self,
         query: &str,
+        // TODO: the hints are BountLogicalType because I want to support `unnest($1)`,
+        // but I don't want to have to add full list support in this PR, so I didn't change `Type` to have
+        // a list variant. In the future, this should be moved over to `Type`, and we should stop
+        // using duckdb types externally to the planner.
+        hints: Vec<Option<BoundLogicalType>>,
         transaction: Arc<dyn CatalogTransaction>,
-    ) -> Result<Vec<BoundLogicalType>, Error> {
+    ) -> Result<StatementDescription, Error> {
         let adapter = Arc::new(DuckDBTransactionAdapter { transaction });
-        Ok(self.planner_context.infer_parameter_types(query, adapter)?)
+        let description = self.planner_context.describe(query, hints, adapter)?;
+        let columns = description
+            .columns
+            .map(|columns| {
+                columns
+                    .into_iter()
+                    .map(|column| {
+                        Ok(catalog::Column {
+                            name: column.name,
+                            col_type: types::type_from_logical(column.column_type)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, Error>>()
+            })
+            .transpose()?;
+        Ok(StatementDescription {
+            parameter_types: description.parameter_types,
+            columns,
+        })
     }
 
     /// Plan a SQL statement whose `$1..$n` placeholders take `parameters`, in

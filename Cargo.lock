@@ -861,6 +861,7 @@ dependencies = [
  "pg_interval_2",
  "pgwire",
  "planner",
+ "postgres-types",
  "rand 0.10.2",
  "rcgen",
  "rstest",

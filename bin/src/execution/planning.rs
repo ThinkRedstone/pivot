@@ -87,14 +87,13 @@ impl PlannerPool {
         })
     }
 
-    /// Plan `query` with an idle planner, or a new one when none is idle, and
-    /// put the planner back afterwards. A planner that panics while planning is
-    /// dropped instead of being handed to the next statement.
-    fn plan(
+    /// Run `use_planner` with an idle planner, or a new one when none is idle,
+    /// and put the planner back afterwards. A planner that panics while in use
+    /// is dropped instead of being handed to the next statement.
+    fn with_planner<T>(
         &self,
-        query: &str,
-        transaction: Arc<dyn planner::catalog::CatalogTransaction>,
-    ) -> Result<planner::Plan, planner::Error> {
+        use_planner: impl FnOnce(&mut planner::Planner) -> Result<T, planner::Error>,
+    ) -> Result<T, planner::Error> {
         let idle_planner = self.idle_planners.lock().unwrap().pop();
         let mut planner = match idle_planner {
             Some(planner) => planner,
@@ -103,19 +102,43 @@ impl PlannerPool {
                 self.catalog.default_datastore_name().to_string(),
             )?,
         };
-        let plan = planner.plan(query, transaction);
+        let result = use_planner(&mut planner);
         self.idle_planners.lock().unwrap().push(planner);
-        plan
+        result
+    }
+
+    fn plan(
+        &self,
+        query: &str,
+        parameters: Vec<planner::ScalarValue>,
+        transaction: Arc<dyn planner::catalog::CatalogTransaction>,
+    ) -> Result<planner::Plan, planner::Error> {
+        self.with_planner(|planner| planner.plan_with_parameters(query, parameters, transaction))
+    }
+
+    fn describe(
+        &self,
+        query: &str,
+        hints: Vec<Option<planner::BoundLogicalType>>,
+        transaction: Arc<dyn planner::catalog::CatalogTransaction>,
+    ) -> Result<planner::StatementDescription, planner::Error> {
+        self.with_planner(|planner| planner.describe(query, hints, transaction))
     }
 }
 
+/// Plan `query` with its `$1..$n` placeholders bound to `parameters`, reusing
+/// a cached plan when the statement has none.
 pub(super) async fn plan_query(
     planner_pool: &Arc<PlannerPool>,
     transaction: Arc<dyn planner::catalog::CatalogTransaction>,
     plan_cache: &PlanCache,
     query: &str,
+    parameters: Vec<planner::ScalarValue>,
 ) -> Result<Arc<planner::Plan>> {
-    if let Some(plan) = plan_cache.get(query, transaction.as_ref())? {
+    // A plan holds its parameters' values as constants, so it only serves
+    // those values.
+    let cacheable_query = parameters.is_empty();
+    if cacheable_query && let Some(plan) = plan_cache.get(query, transaction.as_ref())? {
         return Ok(plan);
     }
 
@@ -123,14 +146,35 @@ pub(super) async fn plan_query(
     let cache_key = query.to_string();
     let query = cache_key.clone();
     let plan = tokio::task::spawn_blocking(move || -> Result<Arc<planner::Plan>> {
-        Ok(Arc::new(planner_pool.plan(&query, transaction)?))
+        Ok(Arc::new(planner_pool.plan(
+            &query,
+            parameters,
+            transaction,
+        )?))
     })
     .await
     .map_err(Error::PlannerPanic)??;
-    if plan.is_cacheable() {
+    if cacheable_query && plan.is_cacheable() {
         plan_cache.insert(cache_key, plan.clone());
     }
     Ok(plan)
+}
+
+/// Bind `query` without planning it: the type of each of its `$1..$n`
+/// placeholders, given `hints`, and the columns it returns.
+pub(super) async fn describe_query(
+    planner_pool: &Arc<PlannerPool>,
+    transaction: Arc<dyn planner::catalog::CatalogTransaction>,
+    query: &str,
+    hints: Vec<Option<planner::BoundLogicalType>>,
+) -> Result<planner::StatementDescription> {
+    let planner_pool = planner_pool.clone();
+    let query = query.to_string();
+    let description =
+        tokio::task::spawn_blocking(move || planner_pool.describe(&query, hints, transaction))
+            .await
+            .map_err(Error::PlannerPanic)??;
+    Ok(description)
 }
 
 #[cfg(test)]

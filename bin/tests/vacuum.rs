@@ -141,7 +141,14 @@ async fn vacuum_in_shell_reclaims_expired_files_and_dropped_tables() {
         .path()
         .join(manifest["dropped_tables"][0]["location"].as_str().unwrap());
 
-    assert!(executor.describe("VACUUM;").await.unwrap().is_none());
+    assert!(
+        executor
+            .describe("VACUUM;", Vec::new())
+            .await
+            .unwrap()
+            .columns
+            .is_none()
+    );
     assert!(old_orphan.exists(), "describing VACUUM must not run it");
     let result = executor
         .execute("/* cleanup */ vAcUuM;".into(), ExecuteOptions::default())

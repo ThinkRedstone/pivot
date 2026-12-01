@@ -12,7 +12,7 @@ struct CatalogContext;
 struct TransactionContext;
 struct OptionalTableWrapper;
 struct ExtractPlanResult;
-struct ExtractParamTypesResult;
+struct DescribeStatementResult;
 struct BridgeErrorInfo;
 struct BridgeLogicalType;
 struct BridgeDecimalValue;
@@ -83,15 +83,9 @@ ExtractPlanResult extract_plan(DuckPlannerContext &ctx, rust::Str query,
                                const ValueList &parameters,
                                const TransactionContext &transaction);
 
-// The type DuckDB inferred for each of a statement's `$1..$n` placeholders.
-struct ParameterTypes {
-	duckdb::vector<duckdb::LogicalType> types;
-};
-
-ExtractParamTypesResult extract_param_types(DuckPlannerContext &ctx, rust::Str query,
-                                            const TransactionContext &transaction);
-size_t parameter_type_count(const ParameterTypes &parameter_types);
-const LogicalType &parameter_type(const ParameterTypes &parameter_types, size_t index);
+DescribeStatementResult describe_statement(DuckPlannerContext &ctx, rust::Str query,
+                                           const ValueList &hints,
+                                           const TransactionContext &transaction);
 
 std::unique_ptr<ValueList> new_value_list();
 void push_value(ValueList &values, std::unique_ptr<Value> value);

@@ -25,9 +25,10 @@ use planner::operator::TransactionStatement;
 use planning::{PlanCache, PlannerPool, plan_query};
 
 pub use copy::CopyIngest;
+pub use planner::{BoundLogicalType, ExtraTypeInfo, LogicalTypeId, ScalarValue};
 pub use types::{
     Command, Error, ExecuteOptions, Execution, ExecutionStats, LIVE_STATS_INTERVAL_VARIABLE,
-    Result, ResultColumn, STATS_VARIABLE, StatementOutput, is_truthy,
+    Result, ResultColumn, STATS_VARIABLE, StatementDescription, StatementOutput, is_truthy,
 };
 
 /// Shared SQL execution state for every frontend of one Pivot instance.
@@ -58,17 +59,19 @@ impl Executor {
         sql: String,
         options: ExecuteOptions,
     ) -> Result<Execution<RecordBatch>> {
-        self.execute_with_output(sql, options, dispatch::copy_out)
+        self.execute_with_output(sql, Vec::new(), options, dispatch::copy_out)
             .await
     }
 
-    /// Execute a statement, converting each result batch with `convert`.
+    /// Execute a statement whose `$1..$n` placeholders take `parameters`, in
+    /// placeholder order, converting each result batch with `convert`.
     ///
     /// `convert` runs on each dispatch worker before the result leaves
     /// dispatch memory; an `Err` fails the statement.
     pub async fn execute_with_output<T, F>(
         &self,
         sql: String,
+        parameters: Vec<ScalarValue>,
         options: ExecuteOptions,
         convert: F,
     ) -> Result<Execution<T>>
@@ -78,7 +81,7 @@ impl Executor {
     {
         let transaction = self.catalog.begin_transaction();
         let result = self
-            .execute_in_transaction(sql, options, transaction.clone(), convert)
+            .execute_in_transaction(sql, parameters, options, transaction.clone(), convert)
             .await;
         match result {
             // A COPY FROM STDIN hands the transaction to whoever drives the
@@ -107,40 +110,44 @@ impl Executor {
         }
     }
 
-    /// Plan a statement without executing it and report its result shape:
-    /// `Some` with the row description for statements that return rows,
-    /// `None` for those that do not (commands, SET, COMPACT, VACUUM, COPY FROM
-    /// STDIN). Planning runs in its own transaction, rolled back before
-    /// returning.
-    pub async fn describe(&self, sql: &str) -> Result<Option<Vec<ResultColumn>>> {
+    /// Describe a statement without planning it: the type of each of its
+    /// `$1..$n` placeholders and the columns it returns.
+    ///
+    /// `hints` types some placeholders up front by position; the rest take
+    /// the type their context gives them, or VARCHAR where none does. The
+    /// statement is bound with the hinted types, so a hint no function accepts
+    /// (e.g. `lower($1)` with a DATE) is an error; a comparison accepts any
+    /// hint, casting it when the statement runs. Runs in its own transaction,
+    /// rolled back before returning.
+    pub async fn describe(
+        &self,
+        sql: &str,
+        hints: Vec<Option<BoundLogicalType>>,
+    ) -> Result<StatementDescription> {
         let transaction = self.catalog.begin_transaction();
-        let plan = plan_query(
-            &self.planner_pool,
-            transaction.clone(),
-            self.plan_cache.as_ref(),
-            sql,
-        )
-        .await;
+        let description =
+            planning::describe_query(&self.planner_pool, transaction.clone(), sql, hints).await;
         transaction.rollback();
-        let plan = plan?;
-
-        if plan.as_set_variable().is_some()
-            || plan.as_compact().is_some()
-            || plan.is_vacuum()
-            || plan.as_copy_from_stdin().is_some()
-            || plan.as_transaction_stmt().is_some()
-        {
-            return Ok(None);
-        }
-        match StatementKind::from_plan(&plan) {
-            StatementKind::Query => Ok(Some(result_columns(&plan)?)),
-            _ => Ok(None),
-        }
+        let description = description?;
+        let columns = description.columns.map(|columns| {
+            columns
+                .into_iter()
+                .map(|column| ResultColumn {
+                    name: column.name,
+                    data_type: planner::types::physical_arrow_type(&column.col_type),
+                })
+                .collect()
+        });
+        Ok(StatementDescription {
+            parameter_types: description.parameter_types,
+            columns,
+        })
     }
 
     async fn execute_in_transaction<T, F>(
         &self,
         sql: String,
+        parameters: Vec<ScalarValue>,
         options: ExecuteOptions,
         transaction: Arc<dyn planner::catalog::CatalogTransaction>,
         convert: F,
@@ -155,6 +162,7 @@ impl Executor {
             transaction.clone(),
             self.plan_cache.as_ref(),
             &sql,
+            parameters,
         )
         .await?;
         let plan_time = started.elapsed();

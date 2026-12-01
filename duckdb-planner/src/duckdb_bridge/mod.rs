@@ -9,10 +9,11 @@
 pub mod duckdb_types;
 
 use crate::catalog_provider::{
-    catalog_bind_table_function, catalog_context_default, catalog_context_names,
-    catalog_does_schema_exist, catalog_get_scalar_function, catalog_get_table,
-    catalog_table_functions, clone_table_function_table, pushdown_filter, table_estimate_row_count,
-    table_supports_late_materialization, CatalogContext, OptionalTableWrapper, TransactionContext,
+    CatalogContext, OptionalTableWrapper, TransactionContext, catalog_bind_table_function,
+    catalog_context_default, catalog_context_names, catalog_does_schema_exist,
+    catalog_get_scalar_function, catalog_get_table, catalog_table_functions,
+    clone_table_function_table, pushdown_filter, table_estimate_row_count,
+    table_supports_late_materialization,
 };
 
 /// CXX bridge to the hand-written C++ glue in `bridge.cpp` / `bridge.h`.
@@ -150,11 +151,19 @@ pub mod ffi {
         pub requires_rebind: bool,
     }
 
-    /// Outcome of `extract_param_types`. On failure `error` describes what
+    /// Outcome of `describe_statement`. On failure `error` describes what
     /// went wrong.
-    struct ExtractParamTypesResult {
+    struct DescribeStatementResult {
         pub error: BridgeErrorInfo,
-        pub parameter_types: UniquePtr<ParameterTypes>,
+        pub parameter_types: UniquePtr<CxxVector<LogicalType>>,
+        /// The result column names and types as binding resolved them. Empty,
+        /// with `root_operator_type` `LOGICAL_INVALID`, when a placeholder no
+        /// context types left DuckDB without a plan.
+        pub result_names: Vec<String>,
+        pub result_types: UniquePtr<CxxVector<LogicalType>>,
+        /// The bound plan's root operator. We want to minimize CPP logic, so the rust wrapper uses
+        /// this to decide if the plan is valid, if it doesn't return rows (e.g. INSERT) or if it's an EXPLAIN.
+        pub root_operator_type: u8,
     }
 
     extern "Rust" {
@@ -238,19 +247,26 @@ pub mod ffi {
             transaction: &TransactionContext,
         ) -> Result<ExtractPlanResult>;
 
-        /// The type DuckDB infers for each of the statement's `$1..$n`
-        /// placeholders while binding it, in placeholder order, with
-        /// `transaction` published as for `extract_plan`. The statement is
-        /// bound but not planned further. A placeholder no context gives a type
-        /// to is `UNKNOWN`.
-        fn extract_param_types(
+        /// Bind the statement without planning it further, with `transaction`
+        /// published as for `extract_plan`, and report the type of each of
+        /// its `$1..$n` placeholders, in placeholder order, and its result
+        /// columns.
+        ///
+        /// `hints` holds a NULL per placeholder: of the placeholder's type
+        /// where the caller knows it, and of type `UNKNOWN` where DuckDB should
+        /// infer it from context. Placeholders past the end of `hints` are
+        /// inferred too. One that no context gives a type to is `UNKNOWN`.
+        fn describe_statement(
             ctx: Pin<&mut DuckPlannerContext>,
             query: &str,
+            // We use this `ValueList` with typed NULLs structure because duckdb doesn't support
+            // planning with unbound but typed params. To support type hints, we supply them as
+            // typed nulls.
+            // TODO: this might be an issue when planning against constrained tables, i.e. tables
+            // in which a column is guaranteed to be not null.
+            hints: &ValueList,
             transaction: &TransactionContext,
-        ) -> Result<ExtractParamTypesResult>;
-        type ParameterTypes;
-        fn parameter_type_count(parameter_types: &ParameterTypes) -> Result<usize>;
-        fn parameter_type(parameter_types: &ParameterTypes, index: usize) -> Result<&LogicalType>;
+        ) -> Result<DescribeStatementResult>;
 
         /// An ordered run of values, filled one `push_value` at a time: a
         /// statement's placeholder values, or the elements of a list value.

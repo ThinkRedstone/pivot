@@ -53,6 +53,8 @@ unicode-width = { workspace = true }
 # Only pulled in by the `perf` feature, for SIGINT-ing the `perf record` child
 # so it flushes its report (a plain `Child::kill` would SIGKILL and lose it).
 libc = { workspace = true, optional = true }
+chrono = "0.4"
+postgres-types = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 # Reads and raises the process's open-file limit at startup (see `server::limits`),
@@ -96,4 +98,3 @@ object-storage = { workspace = true, features = ["test-support"] }
 testcontainers = { version = "0.24", features = ["blocking"] }
 ureq = { workspace = true, features = ["json"] }
 url = { workspace = true }
-chrono = "0.4"

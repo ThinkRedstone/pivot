@@ -297,26 +297,30 @@ PlanHandle::~PlanHandle() {
 	}
 }
 
-// Parse `query` as a single statement and bind it with `parameters`, then hand
-// the planner to `use_planner` while the binding transaction is still open.
+using ParameterData = duckdb::identifier_map_t<duckdb::BoundParameterData>;
+
+// Bind `value` to placeholder `$index`. DuckDB binds a placeholder that already
+// has a value as a constant, which is how bound params end up in the plan. The
+// type is passed explicitly to prevent DuckDB from coercing the value into a
+// different type than the one passed to us.
+static void bind_parameter(ParameterData &parameter_data, duckdb::idx_t index,
+                           const duckdb::Value &value) {
+	parameter_data.emplace(duckdb::Identifier(std::to_string(index)),
+	                       duckdb::BoundParameterData(value, value.type()));
+}
+
+// Parse `query` as a single statement and bind it with `parameter_data`, then
+// hand the planner to `use_planner` while the binding transaction is still open.
 template <class F>
 static void bind_statement(duckdb::Connection &con, const std::string &query,
-                           const ValueList &parameters, F &&use_planner) {
+                           const ParameterData &parameter_data, F &&use_planner) {
 	auto statements = con.ExtractStatements(query);
 	if (statements.size() != 1) {
 		throw duckdb::InvalidInputException("a plan can only be extracted from a single statement");
 	}
 	con.context->RunFunctionInTransaction([&]() {
 		duckdb::Planner planner(*con.context);
-		// DuckDB binds a placeholder that already has a value as a constant, which
-		// is how bound params end up in the plan.
-		// We pass the type explicitly to prevent duckdb from coercing it into a different
-		// type than the one passed to us.
-		for (duckdb::idx_t i = 0; i < parameters.values.size(); i++) {
-			auto &value = parameters.values[i];
-			planner.parameter_data.emplace(std::to_string(i + 1),
-			                               duckdb::BoundParameterData(value, value.type()));
-		}
+		planner.parameter_data = parameter_data;
 		planner.CreatePlan(std::move(statements[0]));
 		use_planner(planner);
 	});
@@ -331,8 +335,12 @@ extract_plan_with_names(duckdb::Connection &con, const std::string &query,
                         const ValueList &parameters,
                         duckdb::vector<std::string> &result_names, bool &requires_rebind) {
 	auto &context = *con.context;
+	ParameterData parameter_data;
+	for (duckdb::idx_t i = 0; i < parameters.values.size(); i++) {
+		bind_parameter(parameter_data, i + 1, parameters.values[i]);
+	}
 	duckdb::unique_ptr<duckdb::LogicalOperator> plan;
-	bind_statement(con, query, parameters, [&](duckdb::Planner &planner) {
+	bind_statement(con, query, parameter_data, [&](duckdb::Planner &planner) {
 		// A placeholder left without a value produces no plan to optimize.
 		if (!planner.plan || planner.properties.parameter_count != parameters.values.size()) {
 			throw duckdb::InvalidInputException(
@@ -412,38 +420,70 @@ ExtractPlanResult extract_plan(DuckPlannerContext &ctx, rust::Str query,
 	return result;
 }
 
-ExtractParamTypesResult extract_param_types(DuckPlannerContext &ctx, rust::Str query,
-                                            const TransactionContext &transaction) {
+DescribeStatementResult describe_statement(DuckPlannerContext &ctx, rust::Str query,
+                                           const ValueList &hints,
+                                           const TransactionContext &transaction) {
 	CurrentTransactionScope transaction_scope(PivotStorageInfo::Get(*ctx.db.instance), transaction);
-	auto parameter_types = std::make_unique<ParameterTypes>();
+	auto parameter_types = std::make_unique<std::vector<LogicalType>>();
+	auto result_types = std::make_unique<std::vector<LogicalType>>();
 
-	ExtractParamTypesResult result;
+	DescribeStatementResult result;
+	result.root_operator_type = static_cast<uint8_t>(duckdb::LogicalOperatorType::LOGICAL_INVALID);
 	result.error = catch_bridge_error([&]() {
+		auto is_hinted = [&](duckdb::idx_t index) {
+			return index < hints.values.size() &&
+			       hints.values[index].type().id() != duckdb::LogicalTypeId::UNKNOWN;
+		};
+		// DuckDB only takes a placeholder's type along with a value (its
+		// `BoundParameterData`), so each hint arrives as a NULL of the hinted
+		// type. A hinted placeholder binds as a constant of that type, so the
+		// others infer their types around it. One without a hint stays unbound
+		// for DuckDB to infer.
+		ParameterData parameter_data;
+		for (duckdb::idx_t i = 0; i < hints.values.size(); i++) {
+			if (is_hinted(i)) {
+				bind_parameter(parameter_data, i + 1, hints.values[i]);
+			}
+		}
 		std::string query_str(query.data(), query.size());
-		bind_statement(ctx.con, query_str, ValueList {}, [&](duckdb::Planner &planner) {
-			for (duckdb::idx_t i = 1; i <= planner.properties.parameter_count; i++) {
-				auto entry = planner.value_map.find(duckdb::Identifier(std::to_string(i)));
+		bind_statement(ctx.con, query_str, parameter_data, [&](duckdb::Planner &planner) {
+			auto parameter_count = planner.properties.parameter_count;
+			if (hints.values.size() > parameter_count) {
+				throw duckdb::InvalidInputException(
+				    "statement takes " + std::to_string(parameter_count) + " parameters, " +
+				    std::to_string(hints.values.size()) + " type hints were supplied");
+			}
+			for (duckdb::idx_t i = 0; i < parameter_count; i++) {
+				if (is_hinted(i)) {
+					parameter_types->push_back(hints.values[i].type());
+					continue;
+				}
+				auto entry = planner.value_map.find(duckdb::Identifier(std::to_string(i + 1)));
 				// DuckDB leaves a placeholder that no context gives a type out of
 				// value_map.
-				parameter_types->types.push_back(entry == planner.value_map.end()
+				parameter_types->push_back(entry == planner.value_map.end()
 				                                     ? duckdb::LogicalType(duckdb::LogicalTypeId::UNKNOWN)
 				                                     : entry->second->return_type);
 			}
+			// A placeholder no context types leaves DuckDB without a plan, so
+			// the statement has no result shape yet.
+			if (!planner.plan) {
+				return;
+			}
+			for (auto &name : planner.names) {
+				result.result_names.push_back(rust::String::lossy(name.GetIdentifierName()));
+			}
+			result_types->assign(planner.types.begin(), planner.types.end());
+			result.root_operator_type = static_cast<uint8_t>(planner.plan->type);
 		});
 	});
 	// Binding created per-statement catalog entries, and no plan takes them.
 	PivotStorageInfo::Get(*ctx.db.instance).ClearTableEntries();
 	result.parameter_types = std::move(parameter_types);
+	result.result_types = std::move(result_types);
 	return result;
 }
 
-size_t parameter_type_count(const ParameterTypes &parameter_types) {
-	return parameter_types.types.size();
-}
-
-const LogicalType &parameter_type(const ParameterTypes &parameter_types, size_t index) {
-	return parameter_types.types[index];
-}
 
 std::unique_ptr<ValueList> new_value_list() {
 	return std::make_unique<ValueList>();

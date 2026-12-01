@@ -180,15 +180,17 @@ fn plan_rejects_parameter_without_value() {
 }
 
 #[test]
-fn infer_parameter_types_reads_casts() {
+fn describe_reads_casts() {
     let mut context = create_context();
 
     let types = context
-        .infer_parameter_types(
+        .describe(
             "SELECT $1::DOUBLE, $2::INTEGER[]",
+            Vec::new(),
             Arc::new(EmptyTransaction),
         )
-        .unwrap();
+        .unwrap()
+        .parameter_types;
 
     let integer_list = BoundLogicalType {
         id: LogicalTypeId::LIST,
@@ -201,44 +203,52 @@ fn infer_parameter_types_reads_casts() {
 }
 
 #[test]
-fn infer_parameter_types_reports_unresolved_placeholder_as_unknown() {
+fn describe_types_unresolved_placeholder_as_varchar() {
     let mut context = create_context();
 
     let types = context
-        .infer_parameter_types("SELECT $1", Arc::new(EmptyTransaction))
-        .unwrap();
+        .describe("SELECT $1", Vec::new(), Arc::new(EmptyTransaction))
+        .unwrap()
+        .parameter_types;
 
-    assert_eq!(types, vec![BoundLogicalType::plain(LogicalTypeId::UNKNOWN)]);
+    assert_eq!(types, vec![BoundLogicalType::plain(LogicalTypeId::VARCHAR)]);
 }
 
 #[test]
-fn infer_parameter_types_lists_reused_placeholder_once() {
+fn describe_lists_reused_placeholder_once() {
     let mut context = create_context();
 
     let types = context
-        .infer_parameter_types("SELECT $1::BIGINT + $1", Arc::new(EmptyTransaction))
-        .unwrap();
+        .describe(
+            "SELECT $1::BIGINT + $1",
+            Vec::new(),
+            Arc::new(EmptyTransaction),
+        )
+        .unwrap()
+        .parameter_types;
 
     assert_eq!(types, vec![BoundLogicalType::plain(LogicalTypeId::BIGINT)]);
 }
 
 #[test]
-fn infer_parameter_types_of_statement_without_placeholders_is_empty() {
+fn describe_of_statement_without_placeholders_is_empty() {
     let mut context = create_context();
 
     let types = context
-        .infer_parameter_types("SELECT 1", Arc::new(EmptyTransaction))
-        .unwrap();
+        .describe("SELECT 1", Vec::new(), Arc::new(EmptyTransaction))
+        .unwrap()
+        .parameter_types;
 
     assert!(types.is_empty());
 }
 
 #[test]
-fn infer_parameter_types_rejects_unknown_table() {
+fn describe_rejects_unknown_table() {
     let mut context = create_context();
 
-    let result = context.infer_parameter_types(
+    let result = context.describe(
         "SELECT * FROM missing_table WHERE x = $1",
+        Vec::new(),
         Arc::new(EmptyTransaction),
     );
 

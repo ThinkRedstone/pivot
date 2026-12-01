@@ -50,7 +50,8 @@ pub struct DynamicScanPredicate {
     pub slot: Arc<BoundarySlot>,
 }
 
-/// A single column in a [`BoundTable`]'s schema: name plus Pivot [`Type`].
+/// A named column of a Pivot [`Type`]: one in a [`BoundTable`]'s schema, or
+/// one a statement returns.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Column {
     pub name: String,

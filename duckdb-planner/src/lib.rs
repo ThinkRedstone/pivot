@@ -73,6 +73,7 @@ use thiserror::Error;
 use tikv_jemalloc_sys as _;
 
 pub use catalog_provider::{DuckDBTable, DuckDBTransaction};
+use duckdb_bridge::duckdb_types::LogicalOperatorType;
 pub use duckdb_bridge::duckdb_types::LogicalTypeId;
 pub use duckdb_bridge::ffi::DuckDBColumn;
 pub use handle::{BridgeError, Expr, LogicalOp, Plan};
@@ -206,28 +207,161 @@ impl PlannerContext {
         Ok(Plan::new(plan, output_names, requires_rebind))
     }
 
-    /// The type DuckDB infers for each of the statement's `$1..$n`
-    /// placeholders, in placeholder order, from the context each one appears
-    /// in. A placeholder no context gives a type to (e.g. `SELECT $1`) is
-    /// `UNKNOWN`.
-    pub fn infer_parameter_types(
+    /// Bind `query` without planning it further, and report the type of each
+    /// of its `$1..$n` placeholders, in placeholder order, and the columns it
+    /// returns.
+    ///
+    /// `hints` gives the type of some placeholders up front, by position; a
+    /// `None` entry, or a placeholder past the end of `hints`, takes the type
+    /// DuckDB infers from the context it appears in, with the hinted ones
+    /// already typed. A placeholder no context gives a type to (e.g.
+    /// `SELECT $1`) is described as VARCHAR. The statement is bound with the
+    /// hinted types, so a hint no function accepts (e.g. `lower($1)` with a
+    /// DATE) is an error, as is more hints than placeholders; a comparison
+    /// accepts any hint, casting it when the statement runs.
+    pub fn describe(
         &mut self,
         query: &str,
+        hints: Vec<Option<BoundLogicalType>>,
         transaction: Arc<dyn DuckDBTransaction>,
-    ) -> Result<Vec<BoundLogicalType>, Error> {
+    ) -> Result<StatementDescription, Error> {
+        let raw_description = self.describe_statement(query, hints, transaction.clone())?;
+        if raw_description.has_plan() {
+            return raw_description.into_description();
+        }
+        // In order for duckDB to produce a valid plan (which we need to know the result columns)
+        // we need every param to be typed. Because of this, we make a second pass after the first,
+        // and provide the first's pass's resolved param types as hints to the second. If a type
+        // wasn't resolved by the first pass, we use VARCHAR as the default (which lines up with
+        // how postgres does it).
+        let hints = raw_description
+            .parameter_types
+            .into_iter()
+            .map(|parameter_type| match parameter_type.id {
+                LogicalTypeId::UNKNOWN => Some(BoundLogicalType::plain(LogicalTypeId::VARCHAR)),
+                _ => Some(parameter_type),
+            })
+            .collect();
+        self.describe_statement(query, hints, transaction)?
+            .into_description()
+    }
+
+    fn describe_statement(
+        &mut self,
+        query: &str,
+        hints: Vec<Option<BoundLogicalType>>,
+        transaction: Arc<dyn DuckDBTransaction>,
+    ) -> Result<RawStatementDescription, Error> {
+        // The bridge reads a NULL of UNKNOWN type as a placeholder to infer.
+        let mut hint_values = ffi::new_value_list()?;
+        for hint in hints {
+            let hint_type = hint.unwrap_or_else(|| BoundLogicalType::plain(LogicalTypeId::UNKNOWN));
+            ffi::push_value(
+                hint_values.pin_mut(),
+                ScalarValue::Null(hint_type).into_duckdb_value()?,
+            )?;
+        }
         let transaction_ctx = catalog_provider::TransactionContext::new(transaction);
-        let result = ffi::extract_param_types(self.cxx_context.pin_mut(), query, &transaction_ctx)?;
+        let result = ffi::describe_statement(
+            self.cxx_context.pin_mut(),
+            query,
+            &hint_values,
+            &transaction_ctx,
+        )?;
         if !result.error.kind.is_empty() {
             return Err(bridge_error(&result.error));
         }
-        let parameter_types = (0..ffi::parameter_type_count(&result.parameter_types)?)
-            .map(|i| {
-                handle::bound_type_from_logical_type(ffi::parameter_type(
-                    &result.parameter_types,
-                    i,
-                )?)
-            })
-            .collect::<Result<Vec<_>, BridgeError>>()?;
-        Ok(parameter_types)
+        Ok(RawStatementDescription {
+            parameter_types: read_logical_types(&result.parameter_types)?,
+            result_names: result.result_names,
+            result_types: read_logical_types(&result.result_types)?,
+            root_operator_type: LogicalOperatorType::from_u8(result.root_operator_type),
+        })
     }
+}
+
+/// One column a statement returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribedColumn {
+    pub name: String,
+    pub column_type: BoundLogicalType,
+}
+
+/// What a statement takes and returns, known from binding it alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementDescription {
+    /// The type of each `$1..$n` placeholder, in placeholder order.
+    pub parameter_types: Vec<BoundLogicalType>,
+    /// The columns the statement returns, in result order; names can repeat
+    /// (`SELECT a, a`). `None` for a statement that returns no rows.
+    pub columns: Option<Vec<DescribedColumn>>,
+}
+
+/// `describe_statement`'s result, before it is turned into a
+/// [`StatementDescription`].
+struct RawStatementDescription {
+    parameter_types: Vec<BoundLogicalType>,
+    result_names: Vec<String>,
+    result_types: Vec<BoundLogicalType>,
+    root_operator_type: LogicalOperatorType,
+}
+
+impl RawStatementDescription {
+    fn has_plan(&self) -> bool {
+        !matches!(
+            self.root_operator_type,
+            LogicalOperatorType::LOGICAL_INVALID
+        )
+    }
+
+    fn into_description(self) -> Result<StatementDescription, Error> {
+        use LogicalOperatorType as L;
+        let returns_rows = match self.root_operator_type {
+            L::LOGICAL_INVALID => {
+                return Err(Error::Bridge(
+                    "binding a statement with every placeholder typed produced no plan".to_string(),
+                ));
+            }
+            L::LOGICAL_INSERT
+            | L::LOGICAL_CREATE_TABLE
+            | L::LOGICAL_CREATE_SCHEMA
+            | L::LOGICAL_DROP
+            | L::LOGICAL_SET
+            | L::LOGICAL_RESET
+            | L::LOGICAL_TRANSACTION
+            | L::LOGICAL_COMPACT
+            | L::LOGICAL_VACUUM
+            | L::LOGICAL_COPY_FROM_STDIN
+            | L::LOGICAL_CREATE_USER => false,
+            _ => true,
+        };
+        // DuckDB declares EXPLAIN's key and value columns, but Pivot renders
+        // the plan as a single text column, one line per row.
+        let column_count = match self.root_operator_type {
+            L::LOGICAL_EXPLAIN => 1,
+            _ => self.result_names.len(),
+        };
+        let columns = returns_rows.then(|| {
+            self.result_names
+                .into_iter()
+                .zip(self.result_types)
+                .take(column_count)
+                .map(|(name, column_type)| DescribedColumn { name, column_type })
+                .collect()
+        });
+        Ok(StatementDescription {
+            parameter_types: self.parameter_types,
+            columns,
+        })
+    }
+}
+
+fn read_logical_types(
+    types: &cxx::CxxVector<ffi::LogicalType>,
+) -> Result<Vec<BoundLogicalType>, Error> {
+    let logical_types = types
+        .iter()
+        .map(handle::bound_type_from_logical_type)
+        .collect::<Result<Vec<_>, BridgeError>>()?;
+    Ok(logical_types)
 }

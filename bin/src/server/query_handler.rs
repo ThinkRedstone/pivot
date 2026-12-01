@@ -3,10 +3,15 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::execution::{Command, ExecuteOptions, Execution, StatementOutput, is_truthy};
+use crate::execution::{
+    Command, ExecuteOptions, Execution, ScalarValue, StatementOutput, is_truthy,
+};
 use crate::server::arrow_to_pgwire::{PGRowBatch, build_field_info, encode_batch};
 use crate::server::auth::Authenticator;
 use crate::server::copy_session;
+use crate::server::parameters::{
+    PivotQueryParser, PreparedStatement, decode_parameters, pg_types_for_parameters,
+};
 use crate::server::peer_hang_up::PeerHangUp;
 use arrow_schema::{Field, Schema};
 use async_trait::async_trait;
@@ -23,7 +28,7 @@ use pgwire::api::results::{
     CopyResponse, DescribePortalResponse, DescribeStatementResponse, FieldFormat, FieldInfo,
     QueryResponse, Response, Tag,
 };
-use pgwire::api::stmt::{NoopQueryParser, StoredStatement};
+use pgwire::api::stmt::StoredStatement;
 use pgwire::api::store::PortalStore;
 use pgwire::api::{
     ClientInfo, ClientPortalStore, ConnectionManager, PgWireConnectionState, PgWireServerHandlers,
@@ -51,11 +56,11 @@ const LIVE_STATS_NOTICE_PREFIX: &str = "live_stats: ";
 #[cfg(feature = "perf")]
 const PERF_FLAG: &str = "perf";
 
-fn into_pgwire_error(error: crate::execution::Error) -> PgWireError {
+pub(super) fn into_pgwire_error(error: crate::execution::Error) -> PgWireError {
     user_error(error.to_string())
 }
 
-fn user_error(message: String) -> PgWireError {
+pub(super) fn user_error(message: String) -> PgWireError {
     let info = ErrorInfo::new("ERROR".to_string(), "XX000".to_string(), message);
     PgWireError::UserError(Box::new(info))
 }
@@ -121,6 +126,7 @@ fn build_command_response(command: Command) -> Response {
 /// One connection's pgwire query frontend for the shared executor.
 pub struct PivotQueryHandler {
     executor: Arc<crate::execution::Executor>,
+    query_parser: Arc<PivotQueryParser>,
     /// Tells when this connection's client has gone away.
     peer_hang_up: PeerHangUp,
 }
@@ -128,6 +134,7 @@ pub struct PivotQueryHandler {
 impl PivotQueryHandler {
     pub fn new(executor: Arc<crate::execution::Executor>, peer_hang_up: PeerHangUp) -> Self {
         Self {
+            query_parser: Arc::new(PivotQueryParser::new(executor.clone())),
             executor,
             peer_hang_up,
         }
@@ -136,6 +143,7 @@ impl PivotQueryHandler {
     async fn run_query(
         &self,
         query: &str,
+        parameters: Vec<ScalarValue>,
         format: FieldFormat,
         collect_stats: bool,
         with_perf: bool,
@@ -162,6 +170,7 @@ impl PivotQueryHandler {
             .executor
             .execute_with_output(
                 query.to_string(),
+                parameters,
                 ExecuteOptions {
                     collect_stats,
                     profile,
@@ -383,6 +392,7 @@ impl PivotQueryHandler {
         &self,
         client: &mut C,
         query: &str,
+        parameters: Vec<ScalarValue>,
         format: FieldFormat,
     ) -> PgWireResult<Response>
     where
@@ -423,7 +433,8 @@ impl PivotQueryHandler {
             }
             None => (None, None),
         };
-        let run_query = self.run_query(query, format, with_stats, with_perf, live_stats);
+        let run_query =
+            self.run_query(query, parameters, format, with_stats, with_perf, live_stats);
         tokio::pin!(run_query);
         let peer_hang_up = self.peer_hang_up.wait();
         tokio::pin!(peer_hang_up);
@@ -513,7 +524,7 @@ impl SimpleQueryHandler for PivotQueryHandler {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         Ok(vec![
-            self.execute_statement(client, query, FieldFormat::Text)
+            self.execute_statement(client, query, Vec::new(), FieldFormat::Text)
                 .await?,
         ])
     }
@@ -544,11 +555,11 @@ fn resolve_result_format(format: &Format) -> PgWireResult<FieldFormat> {
 
 #[async_trait]
 impl ExtendedQueryHandler for PivotQueryHandler {
-    type Statement = String;
-    type QueryParser = NoopQueryParser;
+    type Statement = PreparedStatement;
+    type QueryParser = PivotQueryParser;
 
     fn query_parser(&self) -> Arc<Self::QueryParser> {
-        Arc::new(NoopQueryParser)
+        self.query_parser.clone()
     }
 
     async fn do_describe_statement<C>(
@@ -562,26 +573,18 @@ impl ExtendedQueryHandler for PivotQueryHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        if !target.parameter_types.is_empty() {
-            return Err(user_error(
-                "prepared-statement parameters are not supported yet".to_string(),
-            ));
-        }
-        let columns = self
-            .executor
-            .describe(&target.statement)
-            .await
-            .map_err(into_pgwire_error)?;
-        Ok(match columns {
+        let statement = &target.statement;
+        let parameter_types = pg_types_for_parameters(statement)?;
+        Ok(match &statement.columns {
             // Result formats are only chosen at Bind, so a statement
             // describes its columns as text, as a Postgres server does.
             Some(columns) => DescribeStatementResponse::new(
-                Vec::new(),
-                fields_for_columns(columns, FieldFormat::Text)
+                parameter_types,
+                fields_for_columns(columns.clone(), FieldFormat::Text)
                     .as_ref()
                     .clone(),
             ),
-            None => DescribeStatementResponse::new(Vec::new(), Vec::new()),
+            None => DescribeStatementResponse::new(parameter_types, Vec::new()),
         })
     }
 
@@ -597,15 +600,10 @@ impl ExtendedQueryHandler for PivotQueryHandler {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let format = resolve_result_format(&target.result_column_format)?;
-        let columns = self
-            .executor
-            .describe(&target.statement.statement)
-            .await
-            .map_err(into_pgwire_error)?;
-        Ok(match columns {
-            Some(columns) => {
-                DescribePortalResponse::new(fields_for_columns(columns, format).as_ref().clone())
-            }
+        Ok(match &target.statement.statement.columns {
+            Some(columns) => DescribePortalResponse::new(
+                fields_for_columns(columns.clone(), format).as_ref().clone(),
+            ),
             None => DescribePortalResponse::new(Vec::new()),
         })
     }
@@ -622,14 +620,10 @@ impl ExtendedQueryHandler for PivotQueryHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        if !portal.parameters.is_empty() {
-            return Err(user_error(
-                "prepared-statement parameters are not supported yet".to_string(),
-            ));
-        }
         // Resolved before executing, so a refused request has no effects.
         let format = resolve_result_format(&portal.result_column_format)?;
-        self.execute_statement(client, &portal.statement.statement, format)
+        let parameters = decode_parameters(portal)?;
+        self.execute_statement(client, &portal.statement.statement.sql, parameters, format)
             .await
     }
 }

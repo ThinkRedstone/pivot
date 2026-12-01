@@ -243,16 +243,17 @@ fn plan_rejects_parameter_count_mismatch(
 }
 
 #[rstest]
-fn infer_parameter_types_reads_column_comparisons(mut testing_planner: TestingPlanner) {
+fn describe_reads_column_comparisons(mut testing_planner: TestingPlanner) {
     let transaction = testing_planner.transaction();
 
-    let types = testing_planner.planner.infer_parameter_types(
+    let types = testing_planner.planner.describe(
         "SELECT a FROM example_table WHERE a > $1 AND name = $2",
+        Vec::new(),
         transaction,
     );
 
     assert_eq!(
-        types.unwrap(),
+        types.unwrap().parameter_types,
         vec![
             BoundLogicalType::plain(LogicalTypeId::INTEGER),
             BoundLogicalType::plain(LogicalTypeId::VARCHAR),
@@ -261,12 +262,12 @@ fn infer_parameter_types_reads_column_comparisons(mut testing_planner: TestingPl
 }
 
 #[rstest]
-fn plan_after_infer_parameter_types_uses_inferred_type(mut testing_planner: TestingPlanner) {
+fn plan_after_describe_uses_inferred_type(mut testing_planner: TestingPlanner) {
     let sql = "SELECT a FROM example_table WHERE a > $1 ORDER BY a";
     let transaction = testing_planner.transaction();
     testing_planner
         .planner
-        .infer_parameter_types(sql, transaction)
+        .describe(sql, Vec::new(), transaction)
         .unwrap();
 
     let rows = batches_to_json(&run_batches_with_parameters(
@@ -276,4 +277,66 @@ fn plan_after_infer_parameter_types_uses_inferred_type(mut testing_planner: Test
     ));
 
     assert_eq!(rows, vec![json!({"a": 4}), json!({"a": 5})]);
+}
+
+#[rstest]
+fn describe_keeps_hint_over_inferred_type(mut testing_planner: TestingPlanner) {
+    let transaction = testing_planner.transaction();
+    let hints = vec![Some(BoundLogicalType::plain(LogicalTypeId::BIGINT)), None];
+
+    let types = testing_planner.planner.describe(
+        "SELECT a FROM example_table WHERE a = $1 AND b = $2",
+        hints,
+        transaction,
+    );
+
+    assert_eq!(
+        types.unwrap().parameter_types,
+        vec![
+            BoundLogicalType::plain(LogicalTypeId::BIGINT),
+            BoundLogicalType::plain(LogicalTypeId::INTEGER),
+        ]
+    );
+}
+
+#[rstest]
+fn describe_infers_around_hinted_placeholder(mut testing_planner: TestingPlanner) {
+    let transaction = testing_planner.transaction();
+    let hints = vec![Some(BoundLogicalType::plain(LogicalTypeId::BIGINT))];
+
+    let types = testing_planner
+        .planner
+        .describe("SELECT $1 = $2", hints, transaction);
+
+    assert_eq!(
+        types.unwrap().parameter_types,
+        vec![
+            BoundLogicalType::plain(LogicalTypeId::BIGINT),
+            BoundLogicalType::plain(LogicalTypeId::BIGINT),
+        ]
+    );
+}
+
+#[rstest]
+fn describe_rejects_more_hints_than_placeholders(mut testing_planner: TestingPlanner) {
+    let transaction = testing_planner.transaction();
+    let hints = vec![Some(BoundLogicalType::plain(LogicalTypeId::BIGINT)), None];
+
+    let result = testing_planner
+        .planner
+        .describe("SELECT $1", hints, transaction);
+
+    assert!(result.is_err());
+}
+
+#[rstest]
+fn describe_rejects_hint_the_statement_cannot_use(mut testing_planner: TestingPlanner) {
+    let transaction = testing_planner.transaction();
+    let hints = vec![Some(BoundLogicalType::plain(LogicalTypeId::DATE))];
+
+    let result = testing_planner
+        .planner
+        .describe("SELECT lower($1)", hints, transaction);
+
+    assert!(result.is_err());
 }

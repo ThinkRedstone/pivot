@@ -46,6 +46,17 @@ pub struct ExecuteOptions {
     pub live_stats: Option<LiveStatsSubscription>,
 }
 
+/// What a statement takes and returns, known without planning it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatementDescription {
+    /// The type of each `$1..$n` placeholder, in placeholder order.
+    pub parameter_types: Vec<planner::BoundLogicalType>,
+    /// The columns the statement returns, in result order. `None` for a
+    /// statement that returns no rows (commands, SET, COMPACT, VACUUM, COPY
+    /// FROM STDIN).
+    pub columns: Option<Vec<ResultColumn>>,
+}
+
 /// One result column resolved during planning. This remains available for an
 /// empty result, where no output batch exists to carry a schema.
 #[derive(Clone, Debug, PartialEq, Eq)]
