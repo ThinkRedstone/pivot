@@ -13,7 +13,7 @@ mod primitive_builder;
 mod view_builder;
 
 use arrow_array::ArrayRef;
-use arrow_buffer::Buffer;
+use arrow_buffer::{BooleanBuffer, Buffer};
 pub use bitmap_builder::{
     BitSink, BitmapBuilder, append_bits, bit_at, count_set, expand_present, set_bit, set_run,
     write_bit,
@@ -58,6 +58,11 @@ pub trait ArrayBuilder {
     /// rows, growing the builder by the null count. That is how a nullable
     /// page decodes: its present values in one call, then this.
     fn expand_present(&mut self, rows: usize, present: usize, presence: &[u8], first_bit: usize);
+
+    /// Keeps the elements whose bit of `live` is set, one bit per element
+    /// held, in their order: the rows a decoder wrote, of which the table
+    /// format deleted the others.
+    fn retain_live(&mut self, live: &BooleanBuffer);
 
     /// Consumes the builder and returns the finished Arrow array.
     fn into_array(self, null_buffer: Option<Buffer>) -> ArrayRef;

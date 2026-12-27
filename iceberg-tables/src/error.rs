@@ -225,9 +225,11 @@ pub enum Error {
         source: Box<iceberg::Error>,
     },
     #[error(
-        "delete file `{file}` is not a deletion vector; only deletion vectors are applied, so the table is not read"
+        "delete file `{file}` is neither a deletion vector nor a Parquet position-delete file; no other delete file is applied, so the table is not read"
     )]
     DeleteFile { file: String },
+    #[error("the position-delete file `{file}` is invalid: {message}")]
+    PositionDeleteFile { file: String, message: String },
     #[error("the deletion vector for `{file}` is invalid: {message}")]
     DeletionVector { file: String, message: String },
 }

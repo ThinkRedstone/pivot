@@ -303,7 +303,7 @@ fn footer_load_keeps_many_reads_in_flight() {
 }
 
 /// A one-worker scan across many remote files keeps several column-chunk reads
-/// in flight at once (the serial `RowGroupInjector::try_recv -> None` bug pins it
+/// in flight at once (the serial `InMemoryInjector::try_recv -> None` bug pins it
 /// at one). The peak is reset after the footer load so it measures only the scan.
 /// Read-ahead is the io_uring path; non-Linux reads sync.
 #[test]

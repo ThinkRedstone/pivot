@@ -51,6 +51,7 @@ use crate::thrift::general::Encoding;
 use crate::thrift::headers::DictionaryPageHeader;
 use crate::types::page::DecompressedPage;
 use arrow_array::{ArrayRef, RecordBatch, Scalar};
+use arrow_buffer::BooleanBuffer;
 use bytes::Bytes;
 use dispatch::memory::{ReaderPosition, SlabAllocator};
 use std::convert::Infallible;
@@ -141,6 +142,16 @@ pub trait LeafDecoder {
 
     /// Decodes the next `size` rows into an Arrow array.
     fn read(&mut self, allocator: &mut SlabAllocator, size: usize) -> Result<ArrayRef>;
+
+    /// Decodes the next `live.len()` rows into an Arrow array of those whose
+    /// bit of `live` is set: the rows the table format left live. The rows
+    /// it deleted are dropped where they were decoded, before they reach a
+    /// batch.
+    fn read_live(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        live: &BooleanBuffer,
+    ) -> Result<ArrayRef>;
 
     /// Installs a pushed-down equality constant. A constant whose type does
     /// not match the column is ignored (the query's `Filter` still applies

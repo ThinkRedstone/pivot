@@ -13,7 +13,7 @@
 
 use crate::api::{BuildContext, OperatorFactory, OperatorGraphBuilder};
 use crate::operations::channels::{ChannelFactory, Sender};
-use crate::operations::unary::{self, Unary, UnaryFactory, UnaryOperator};
+use crate::operations::unary::{self, ConvergingUnaryOperatorFactory, Unary, UnaryFactory};
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
 use std::sync::Arc;
@@ -134,27 +134,16 @@ where
         sender: Box<dyn Sender<O>>,
         context: &mut BuildContext,
     ) -> OperatorGraphBuilder {
-        let (tx, rx) = self.channel_factory.build();
         let mut inputs = self.inputs.into_iter();
-        let first = inputs.next().expect("at least one input stream");
-        let first_chain = first.build(Box::new(tx.clone()), context);
-        let operator = context.create_next_operator_context(self.plan_node_id);
-        let sender = context.count_rows_sent(operator.operator_idx, sender);
-        let built = self.transform.build_unary(&operator);
-        let mut graph = first_chain.with(
-            operator.operator_idx,
-            Box::new(UnaryOperator::new(
-                built.inner,
-                rx,
-                sender,
-                self.siblings_left,
-            )),
-            built.evictor,
-        );
-        for input in inputs {
-            let side = input.build(Box::new(tx.clone()), context);
-            graph = graph.with_input_side_graph(side);
-        }
-        graph
+        let first_input = inputs.next().expect("at least one input stream");
+        Box::new(ConvergingUnaryOperatorFactory::new(
+            first_input,
+            inputs.collect(),
+            self.transform,
+            self.channel_factory,
+            self.siblings_left,
+            self.plan_node_id,
+        ))
+        .build(sender, context)
     }
 }

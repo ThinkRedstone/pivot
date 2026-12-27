@@ -459,6 +459,46 @@ impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
     }
 
     fn read(&mut self, allocator: &mut SlabAllocator, size: usize) -> Result<ArrayRef> {
+        let (builder, validity, parent_validity) = self.decode_rows(allocator, size)?;
+        self.hold_parent_validity(parent_validity, builder.len());
+        Ok(builder.into_array(validity.map(|v| v.into_buffer())))
+    }
+
+    fn read_live(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        live: &BooleanBuffer,
+    ) -> Result<ArrayRef> {
+        let (mut builder, mut validity, mut parent_validity) =
+            self.decode_rows(allocator, live.len())?;
+        builder.retain_live(live);
+        if let Some(validity) = &mut validity {
+            validity.retain_live(live);
+        }
+        if let Some(parent_validity) = &mut parent_validity {
+            parent_validity.retain_live(live);
+        }
+        self.hold_parent_validity(parent_validity, builder.len());
+        Ok(builder.into_array(validity.map(|v| v.into_buffer())))
+    }
+}
+
+impl<L: LeafType> TypedLeafDecoder<L> {
+    /// Keep `bits`, the validity of the enclosing object for each of the
+    /// `row_count` rows the latest read returned, until the next read.
+    fn hold_parent_validity(&mut self, bits: Option<ValidityBuilder>, row_count: usize) {
+        self.parent_validity =
+            bits.map(|bits| NullBuffer::new(BooleanBuffer::new(bits.into_buffer(), 0, row_count)));
+    }
+
+    /// Decodes the next `size` rows into a builder, with their validity when
+    /// a page of them has a null, and the validity of the enclosing object
+    /// when this leaf tracks it.
+    fn decode_rows(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        size: usize,
+    ) -> Result<(L::Builder, Option<ValidityBuilder>, Option<ValidityBuilder>)> {
         let mut builder = L::Builder::with_capacity(allocator, size);
         match self.dict.as_deref() {
             Some(DictStorage::Contiguous(d)) => d.register_onto(&mut builder),
@@ -544,10 +584,7 @@ impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
             }
         }
 
-        self.parent_validity = parent_validity
-            .map(|bits| NullBuffer::new(BooleanBuffer::new(bits.into_buffer(), 0, builder.len())));
-        let null_buffer = validity.map(|v| v.into_buffer());
-        Ok(builder.into_array(null_buffer))
+        Ok((builder, validity, parent_validity))
     }
 }
 

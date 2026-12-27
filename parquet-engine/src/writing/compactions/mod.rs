@@ -145,11 +145,8 @@ pub fn compact_to_object_store(
     }
     // Both scans must agree on physical positions. Reject deletes before
     // starting either scan so deleted values can never reappear in the output.
-    if table
-        .row_groups()
-        .iter()
-        .any(|group| group.live_rows() != group.num_rows)
-    {
+    let mut row_groups = table.row_groups().iter();
+    if row_groups.any(|group| group.deletes.is_some()) {
         return Err(SortKeyOrderError::DeletedRows.into());
     }
     let group_count = (table.total_rows() as usize).div_ceil(size.row_group_rows);

@@ -9,7 +9,11 @@ use arrow_array::{Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 
 use common::*;
-use dispatch::values_input;
+use dispatch::{
+    ConvergingUnaryOperatorFactory, MapFactory, NullaryOperatorFactory, OneShotNullaryFactory,
+    OperatorFactory, OperatorSpec, stealable, values_input,
+};
+use std::sync::atomic::AtomicUsize;
 
 fn int64_batch(name: &str, nullable: bool, values: Vec<Option<i64>>) -> RecordBatch {
     RecordBatch::try_new(
@@ -117,4 +121,28 @@ fn an_empty_input_does_not_stall_the_union() {
         .unwrap();
 
     assert_eq!(count_nulls_and_collect_values(&results), (0, vec![1, 2]));
+}
+
+#[test]
+fn a_worker_looks_for_work_in_the_last_input_of_a_converging_stage_first() {
+    let dispatcher = dispatch(1);
+    let emit_once = |value: i64| -> Box<dyn OperatorFactory<i64>> {
+        let source = OneShotNullaryFactory::new(move || Some(value));
+        Box::new(NullaryOperatorFactory::new(source, None))
+    };
+    let mut channels = stealable::<i64>(dispatcher.topology()).into_iter();
+    let stage = ConvergingUnaryOperatorFactory::new(
+        emit_once(1),
+        vec![emit_once(2)],
+        MapFactory(|value: i64| Ok(value)),
+        channels.next().unwrap(),
+        Arc::new(AtomicUsize::new(1)),
+        None,
+    );
+
+    let values = OperatorSpec::new(dispatcher.clone(), [stage])
+        .collect()
+        .unwrap();
+
+    assert_eq!(values, [2, 1]);
 }

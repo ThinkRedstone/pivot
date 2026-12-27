@@ -17,6 +17,7 @@ use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 
 use super::ArrayBuilder;
 use super::bitmap_builder::expand_present;
+use crate::arrays::retain_live_values;
 use crate::memory::{SlabAllocator, SlabBuffer};
 
 /// Accumulates 128-bit views and their backing data blocks, then finalises
@@ -122,6 +123,13 @@ impl<V: ByteViewType> ArrayBuilder for ViewBuilder<V> {
         // must hold for the array to be safe to interpret.
         let slots = unsafe { std::slice::from_raw_parts_mut(self.views.ptr_at_index(start), rows) };
         expand_present(slots, present, presence, first_bit, 0);
+    }
+
+    fn retain_live(&mut self, live: &BooleanBuffer) {
+        // SAFETY: the first `len` views are written. A view kept points into
+        // a block the builder still holds.
+        let views = unsafe { std::slice::from_raw_parts_mut(self.views.ptr_at_index(0), self.len) };
+        self.len = retain_live_values(views, live);
     }
 
     fn into_array(self, null_buffer: Option<Buffer>) -> ArrayRef {

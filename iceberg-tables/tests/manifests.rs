@@ -11,10 +11,10 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, Int32Array, Int64Array, Scalar, TimestampMicrosecondArray};
 use iceberg::io::FileIO;
 use iceberg::spec::{
-    FieldSummary, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestFile,
-    ManifestListWriter, ManifestWriterBuilder, NestedField, Operation, PrimitiveType, Schema,
-    Snapshot, SortOrder, Summary, TableMetadata, TableMetadataBuilder,
-    Transform as IcebergTransform, Type, UnboundPartitionSpec,
+    DataContentType, DataFileBuilder, DataFileFormat, FieldSummary, FormatVersion, MAIN_BRANCH,
+    ManifestContentType, ManifestFile, ManifestListWriter, ManifestWriterBuilder, NestedField,
+    Operation, PrimitiveType, Schema, Snapshot, SortOrder, Struct, Summary, TableMetadata,
+    TableMetadataBuilder, Transform as IcebergTransform, Type, UnboundPartitionSpec,
 };
 use iceberg_tables::files::data_files::AddedDataFile;
 use iceberg_tables::test_support::ManifestList;
@@ -86,6 +86,17 @@ fn summary(bytes: Option<Vec<u8>>) -> FieldSummary {
         contains_nan: Some(false),
         lower_bound: bytes.clone().map(Into::into),
         upper_bound: bytes.map(Into::into),
+    }
+}
+
+/// The summary of an integer partition field holding the values from
+/// `lowest` to `highest`.
+fn summarize_integers(lowest: i32, highest: i32) -> FieldSummary {
+    FieldSummary {
+        contains_null: false,
+        contains_nan: Some(false),
+        lower_bound: Some(lowest.to_le_bytes().to_vec().into()),
+        upper_bound: Some(highest.to_le_bytes().to_vec().into()),
     }
 }
 
@@ -179,9 +190,10 @@ async fn list_manifests(metadata: &TableMetadata, manifests: Vec<ManifestFile>) 
 }
 
 /// What a scan over `filters` comes to in a table whose one snapshot lists
-/// `manifests`, delete manifests of [`evolved_table`] of which only those
-/// `is_written` accepts by their place in the list exist, each holding no
-/// delete: a scan that reads one of the others fails.
+/// one data file, under the spec that partitions by nothing, which every
+/// scan selects, and `manifests`, delete manifests of [`evolved_table`] of
+/// which only those `is_written` accepts by their place in the list exist,
+/// each holding no delete: a scan that reads one of the others fails.
 async fn scan_listing_delete_manifests(
     manifests: &[ManifestFile],
     is_written: &dyn Fn(usize) -> bool,
@@ -207,6 +219,29 @@ async fn scan_listing_delete_manifests(
         let input = file_io.new_input("memory:///empty.avro").unwrap();
         input.read().await.unwrap()
     };
+    let data_manifest = {
+        let written = fixture.write_data_file(entry("a", 10, 1, 1), 1);
+        let data_file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path(location.build_uri_for_path(&written.file.path).unwrap())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(written.file.size)
+            .record_count(10)
+            .partition(Struct::empty())
+            .partition_spec_id(3)
+            .build()
+            .unwrap();
+        let output = location
+            .build_file_io()
+            .new_output(location.build_metadata_uri("data.avro"))
+            .unwrap();
+        let schema = metadata.current_schema().clone();
+        let unpartitioned = metadata.partition_spec_by_id(3).unwrap().as_ref().clone();
+        let mut writer =
+            ManifestWriterBuilder::new(output, Some(1), schema, unpartitioned).build_v2_data();
+        writer.add_file(data_file, 1).unwrap();
+        writer.write_manifest_file().await.unwrap()
+    };
     let listed = manifests.iter().enumerate().map(|(position, manifest)| {
         if is_written(position) {
             let key = location.metadata_key(&manifest.manifest_path);
@@ -221,7 +256,9 @@ async fn scan_listing_delete_manifests(
     let list = {
         let output = file_io.new_output(MANIFEST_LIST).unwrap();
         let mut writer = ManifestListWriter::v2(output.writer().await.unwrap(), 1, None, 1);
-        writer.add_manifests(listed).unwrap();
+        writer
+            .add_manifests(std::iter::once(data_manifest).chain(listed))
+            .unwrap();
         writer.close().await.unwrap();
         file_io
             .new_input(MANIFEST_LIST)
@@ -249,14 +286,16 @@ fn before_day_18263() -> Vec<Expression> {
 
 #[tokio::test]
 async fn a_delete_manifest_is_pruned_by_the_partition_summaries_of_its_own_spec() {
-    let integer = |value: i32| summary(Some(value.to_le_bytes().to_vec()));
+    let integers = summarize_integers;
     let region = || summary(Some(b"west".to_vec()));
-    // Day 18263 is 2020-01-02, in month 600.
+    // Day 18263 is 2020-01-02, in month 600. A summary of several values
+    // leaves its manifest several partitions, which a scan that looks at
+    // the manifest reads it to learn.
     let manifests = vec![
-        delete_manifest_entry(0, 0, Some(vec![region(), integer(600)])),
-        delete_manifest_entry(1, 1, Some(vec![integer(18_263)])),
-        delete_manifest_entry(2, 2, Some(vec![integer(601), region()])),
-        delete_manifest_entry(1, 3, Some(vec![integer(18_262)])),
+        delete_manifest_entry(0, 0, Some(vec![region(), integers(599, 600)])),
+        delete_manifest_entry(1, 1, Some(vec![integers(18_263, 18_264)])),
+        delete_manifest_entry(2, 2, Some(vec![integers(601, 602), region()])),
+        delete_manifest_entry(1, 3, Some(vec![integers(18_261, 18_262)])),
         delete_manifest_entry(3, 4, None),
         delete_manifest_entry(0, 5, None),
         delete_manifest_entry(0, 6, Some(vec![region(), summary(None)])),

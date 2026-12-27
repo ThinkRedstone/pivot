@@ -36,10 +36,11 @@ use uuid::Uuid;
 pub const HOUR_MS: i64 = 60 * 60 * 1000;
 
 /// One worker pool shared by every test in the binary, for the reads a
-/// load makes over it.
+/// load makes over it. Its ring has the slots for every test of a binary to
+/// run a scan at once, each scan holding a few on each worker while it runs.
 pub fn test_pool() -> DataFlowDispatcher {
     static POOL: OnceLock<Dispatch> = OnceLock::new();
-    POOL.get_or_init(|| Dispatch::spin_up(2, 64, None))
+    POOL.get_or_init(|| Dispatch::spin_up(2, 128, None))
         .dispatcher()
         .clone()
 }

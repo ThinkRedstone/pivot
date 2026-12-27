@@ -16,7 +16,9 @@
 //! ```
 //!
 //! [`get_bytes`](CacheFill::get_bytes) may split across slots, so raw page
-//! bytes pack tightly and a page larger than a slot still fits.
+//! bytes pack tightly and a page larger than a slot still fits. A builder
+//! whose bytes must lie in one slab asks for them with
+//! [`get_unsplit_bytes`](CacheFill::get_unsplit_bytes).
 //!
 //! Writing into a reader-pinned slot is sound because a carved region is not
 //! yet in any map (no reader can reach it), the bump pointer keeps regions
@@ -115,6 +117,36 @@ impl<'a> CacheFill<'a> {
         slabs
     }
 
+    /// How many bytes the slot being packed has left, which
+    /// [`get_unsplit_bytes`](Self::get_unsplit_bytes) carves without
+    /// starting another: none before the first slot, in a slot packed to
+    /// its end, and in a transient fill, which packs no slot.
+    pub fn count_bytes_left_in_slot(&self) -> usize {
+        match &self.region {
+            FillRegion::Packed { cursor, .. } => cursor.remaining(),
+            FillRegion::Transient { .. } => 0,
+        }
+    }
+
+    /// `len` bytes in one slab: at least one, at most a slot's worth. Where
+    /// the slot being packed has fewer left they start the next slot, and
+    /// its tail stays unused.
+    pub fn get_unsplit_bytes(&mut self, len: usize) -> Slab {
+        assert!(
+            0 < len && len <= BUFFER_SIZE,
+            "{len} bytes are not carved as one slab"
+        );
+        match &self.region {
+            FillRegion::Packed { .. } => {
+                if self.cursor().remaining() < len {
+                    self.rotate();
+                }
+                self.carve(len)
+            }
+            FillRegion::Transient { .. } => self.carve_transient_slab(len),
+        }
+    }
+
     /// The slabs carved so far, in order, with their extents. Consumes the
     /// fill: the builder is done writing.
     pub(crate) fn into_carved_slabs(self) -> Vec<CarvedSlab> {
@@ -164,8 +196,8 @@ impl<'a> CacheFill<'a> {
         let offset = cursor.take(len);
         let pin = cursor.pin();
         // The tenant is recorded before anything is published, so even if the
-        // build fails or loses a duplicate race the slot's list still names
-        // every entry that could reference it.
+        // build fails the slot's list still names every entry that could
+        // reference it.
         tenants.push(slot, (*key).clone());
         let ptr = unsafe { (pin.ptr as *mut u8).add(offset) };
         let slab = Slab::new(ptr, len, SlabBacking::Cached(pin));

@@ -1143,6 +1143,38 @@ mod tests {
         assert_eq!(disk_reads_issued.load(Ordering::Relaxed), 2);
     }
 
+    /// Reads counted without a charge use up the reads a turn may ask for:
+    /// a pass after them issues no read, whatever room the budget has.
+    #[test]
+    fn saturating_the_available_io_issues_no_read_in_a_turn_with_no_read_left() {
+        let reads_issued = Arc::new(AtomicUsize::new(0));
+        let (err_tx, _err_rx) = mpsc::channel();
+        let (stats_tx, _stats_rx) = mpsc::channel();
+        let mut flow = DataFlow::new(
+            0,
+            Arc::new(AtomicBool::new(false)),
+            err_tx,
+            vec![Box::new(ReadingAheadOperator {
+                medium: crate::io::ReadMedium::Network,
+                read_bytes: 10,
+                charges: Vec::new(),
+                reads_issued: reads_issued.clone(),
+            })],
+            vec![None],
+            Vec::new(),
+            HashMap::default(),
+            stats_tx,
+            false,
+        );
+        let mut requester = IORequester::default();
+        requester.force_read_ahead_budget(crate::io::ReadMedium::Network, 30);
+        while requester.try_count_read_this_turn() {}
+
+        flow.saturate_available_io(&RefCell::new(requester));
+
+        assert_eq!(reads_issued.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn a_dataflow_that_never_spilled_leaves_the_spill_directory_alone_when_dropped() {
         let spill_directory = TestSpillDirectory::new();

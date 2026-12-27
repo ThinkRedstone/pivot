@@ -28,6 +28,11 @@
 //! which makes the balance between the forms of the same data an explicit
 //! target instead of whatever their lifetimes add up to.
 //!
+//! The evictor moves hands in rounds, and each region counts its own (see
+//! [`Clock::start_sweep_round`]): which families sweep in a round is read off
+//! its number, so that the hands of every cache move at one average speed
+//! whichever worker runs the round and however few rounds an eviction takes.
+//!
 //! The sweep is per region so eviction only ever frees slots the evicting
 //! worker may acquire (node-local memory, see
 //! [`RingLayout`](super::RingLayout)); touches are global, since any worker's
@@ -107,6 +112,8 @@ pub struct Clock {
     /// One sweep hand per cache per region, `[cache][region]`; region `r`
     /// covers `r * slots_per_region..(r + 1) * slots_per_region`.
     hands: Box<[Box<[AtomicUsize]>]>,
+    /// How many rounds of eviction each region has had, `[region]`.
+    sweep_rounds: Box<[AtomicUsize]>,
     slots_per_region: usize,
     /// Slots each cache owns in each region, `[cache][region]`, maintained by
     /// [`bind`](Self::bind) and [`release`](Self::release), the two functions
@@ -151,6 +158,7 @@ impl Clock {
                 .iter()
                 .map(|_| (0..region_count).map(|_| AtomicUsize::new(0)).collect())
                 .collect(),
+            sweep_rounds: (0..region_count).map(|_| AtomicUsize::new(0)).collect(),
             slots_per_region,
             owned: policies
                 .iter()
@@ -289,6 +297,14 @@ impl Clock {
     /// ceiling). Sizes the evictor's patience thresholds.
     pub fn max_lives(&self) -> u8 {
         *MAX_LIVES
+    }
+
+    /// Count one more round of eviction in `region` and return its number,
+    /// the rounds the region had before it. The count is the region's, shared
+    /// by every worker that evicts from it and carried from one eviction to
+    /// the next.
+    pub fn start_sweep_round(&self, region: usize) -> usize {
+        self.sweep_rounds[region].fetch_add(1, Relaxed)
     }
 
     /// Advance `cache`'s hand in `region` one slot. A slot that is free or

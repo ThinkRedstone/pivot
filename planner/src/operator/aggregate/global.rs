@@ -63,7 +63,7 @@ impl Aggregate {
         // A lone unfiltered COUNT(*) is the sum of every row group's row count.
         // Emit the same Int64 "count" column the scan-based aggregate path does.
         if self.is_lone_count_star() {
-            let Some(count) = scan.table.row_count() else {
+            let Some(count) = scan.table.row_count().map_err(Error::TableScan)? else {
                 return Ok(None);
             };
             let array = Int64Array::from(vec![count]);

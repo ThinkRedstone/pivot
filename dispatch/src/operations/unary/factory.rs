@@ -110,6 +110,101 @@ impl<I: 'static, O: 'static, UF: UnaryFactory<I, O>, C: ChannelFactory<I>, OP: O
     }
 }
 
+/// An [`OperatorFactory`] of a unary stage that several chains converge on.
+///
+/// Every input chain sends into the one channel the stage reads, the way
+/// every stage reads its input. The graph carries an edge from each input's
+/// tail to the stage, so the stage finishes only once every input chain has,
+/// and a lull on one input is never mistaken for the end.
+///
+/// A worker with no work in the stage or after it looks for some in the
+/// input chains one after the other, the last input's whole chain first: an
+/// earlier input is asked only when no stage of a later one has work.
+///
+/// The first input keeps its type, as the head of a [`UnaryOperatorFactory`]
+/// does, and with no other input the stage is the one that factory builds.
+pub struct ConvergingUnaryOperatorFactory<I, O, UF, C, OP>
+where
+    UF: UnaryFactory<I, O>,
+    C: ChannelFactory<I>,
+    OP: OperatorFactory<I>,
+{
+    /// The head of the first input chain.
+    first_input: OP,
+    /// The head of every other input chain, in input order.
+    other_inputs: Vec<Box<dyn OperatorFactory<I>>>,
+    siblings_left: Arc<AtomicUsize>,
+    unary_factory: UF,
+    /// This worker's endpoint of the channel every input sends into.
+    channel_factory: C,
+    /// The plan node the stage is created for (see
+    /// [`OperatorDescription::plan_node_id`](crate::OperatorDescription::plan_node_id)).
+    plan_node_id: Option<Identifier>,
+    _phantom: std::marker::PhantomData<fn(I) -> O>,
+}
+
+impl<I, O, UF, C, OP> ConvergingUnaryOperatorFactory<I, O, UF, C, OP>
+where
+    UF: UnaryFactory<I, O>,
+    C: ChannelFactory<I>,
+    OP: OperatorFactory<I>,
+{
+    pub fn new(
+        first_input: OP,
+        other_inputs: Vec<Box<dyn OperatorFactory<I>>>,
+        unary_factory: UF,
+        channel_factory: C,
+        siblings_left: Arc<AtomicUsize>,
+        plan_node_id: Option<Identifier>,
+    ) -> Self {
+        Self {
+            first_input,
+            other_inputs,
+            siblings_left,
+            unary_factory,
+            channel_factory,
+            plan_node_id,
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<I: 'static, O: 'static, UF, C, OP> OperatorFactory<O>
+    for ConvergingUnaryOperatorFactory<I, O, UF, C, OP>
+where
+    UF: UnaryFactory<I, O>,
+    C: ChannelFactory<I>,
+    C::Sender: Clone,
+    OP: OperatorFactory<I>,
+{
+    /// Build the stage over the first input's chain, then every other input
+    /// as a side graph feeding that same stage.
+    fn build(
+        self: Box<Self>,
+        sender: Box<dyn Sender<O>>,
+        context: &mut BuildContext,
+    ) -> OperatorGraphBuilder {
+        let (tx, rx) = self.channel_factory.build();
+        let first_chain = Box::new(self.first_input).build(Box::new(tx.clone()), context);
+        let operator_context = context.create_next_operator_context(self.plan_node_id);
+        let sender = context.count_rows_sent(operator_context.operator_idx, sender);
+        let Built {
+            inner: unary,
+            evictor,
+        } = self.unary_factory.build_unary(&operator_context);
+        let mut graph = first_chain.with(
+            operator_context.operator_idx,
+            Box::new(UnaryOperator::new(unary, rx, sender, self.siblings_left)),
+            evictor,
+        );
+        for input in self.other_inputs {
+            let side = input.build(Box::new(tx.clone()), context);
+            graph = graph.with_input_side_graph(side);
+        }
+        graph
+    }
+}
+
 /// Like [`UnaryOperatorFactory`], but for the root of a dataflow (no upstream head).
 ///
 /// Uses a [`RootChannelFactory`] that only produces a receiver — the sender lives

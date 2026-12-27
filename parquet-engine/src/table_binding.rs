@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use arrow_array::{ArrayRef, Scalar};
 use dispatch::{DataFlowDispatcher, Projection, RecordBatchOperatorSpec};
 use planner::catalog::{
-    BoundTable, Column, DynamicScanPredicate, Result as CatalogResult, TableReference,
-    TableRevision,
+    BoundTable, Column, DynamicScanPredicate, Error as CatalogError, Result as CatalogResult,
+    TableReference, TableRevision,
 };
 use planner::expression::Expression;
 
@@ -70,7 +70,7 @@ pub trait ParquetBackedTable: std::fmt::Debug + Send + Sync {
     fn select_scan(&self, filters: &[Expression]) -> CatalogResult<ScanSelection>;
 
     /// The rows a scan of the whole table returns, when this version's
-    /// metadata counts them exactly; `None` when only a scan can.
+    /// metadata counts them exactly; `None` when it does not.
     fn count_rows(&self) -> Option<i64>;
 
     /// The size of the whole table as the cost model takes it; `None` when
@@ -114,6 +114,10 @@ pub struct ParquetTableBinding {
     /// compiled from a clone of this binding, reuse the one load. A plan
     /// kept for a later execution keeps the footers it reads here.
     cached_scan_selection: Arc<Mutex<Option<Arc<ScanSelection>>>>,
+    /// The worker pool whose caches may count the table's rows where its
+    /// metadata does not: planning runs off the pool, and only a worker
+    /// reaches those caches.
+    dispatcher: DataFlowDispatcher,
 }
 
 impl std::fmt::Debug for ParquetTableBinding {
@@ -127,9 +131,14 @@ impl std::fmt::Debug for ParquetTableBinding {
 }
 
 impl ParquetTableBinding {
-    /// A binding over `table` with no filters pushed yet. Nothing of the
-    /// table is read.
-    pub fn new(reference: TableReference, table: impl ParquetBackedTable + 'static) -> Self {
+    /// A binding over `table` with no filters pushed yet, which asks the
+    /// pool of `dispatcher` what the table's metadata leaves it to count.
+    /// Nothing of the table is read.
+    pub fn new(
+        reference: TableReference,
+        table: impl ParquetBackedTable + 'static,
+        dispatcher: DataFlowDispatcher,
+    ) -> Self {
         let columns = table.columns();
         Self {
             reference,
@@ -137,6 +146,7 @@ impl ParquetTableBinding {
             columns,
             filters: Vec::new(),
             cached_scan_selection: Arc::default(),
+            dispatcher,
         }
     }
 
@@ -338,13 +348,28 @@ impl BoundTable for ParquetTableBinding {
         self.load_pruned_parquet().ok()?.column_min_max(column)
     }
 
-    fn row_count(&self) -> Option<i64> {
+    fn row_count(&self) -> CatalogResult<Option<i64>> {
         // Only sound for the whole, unfiltered table: a pushed-down filter
         // means the scan this binding stands for excludes rows.
         if !self.is_unfiltered() {
-            return None;
+            return Ok(None);
         }
-        self.table.count_rows()
+        if let Some(rows) = self.table.count_rows() {
+            return Ok(Some(rows));
+        }
+        // A table whose metadata does not count its rows is counted from
+        // the row groups a scan would read where the pool's caches, which a
+        // worker reaches, hold every deleted row still to be read. A view
+        // that cannot be selected means "scan", which reports what is wrong.
+        let Ok(row_groups) = self.load_pruned_parquet() else {
+            return Ok(None);
+        };
+        // The worker's answer is the count, or that a file's deleted rows
+        // are not all cached. A dataflow that fails has neither, and fails
+        // the query.
+        self.dispatcher
+            .run_on_worker(move || row_groups.count_live_rows_without_reading())
+            .map_err(|error| CatalogError::Other(Box::new(error)))
     }
 
     fn estimate_row_count(&self) -> Option<u64> {

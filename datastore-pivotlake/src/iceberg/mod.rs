@@ -10,7 +10,9 @@
 //! A version is loaded from its metadata file and its manifest list alone.
 //! Its live files are read through the parts its data manifests are cut
 //! into, by partition and by column, when a scan, a commit or a maintenance
-//! pass asks for them; the parts of every table are held in one cache, the
+//! pass asks for them, and a scan finds the delete files of its partitions
+//! through the parts its delete manifests are cut into, by partition; the
+//! parts of every table are held in one cache, the
 //! one the datastore was opened with, and
 //! nothing else is kept of a manifest. A version holds no footer: a scan, a merge or a layout
 //! measurement takes the row groups of the files it works on and lets go

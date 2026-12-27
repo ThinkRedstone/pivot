@@ -2,6 +2,9 @@
 //!
 //! - [`fetching`] — the source: injects a table's row groups and reads each
 //!   projected column chunk over the io_uring ring (disk or HTTP).
+//! - [`deleted_positions`] — after the source and beside the path its row
+//!   groups take, for the files a table format deleted rows from: gathers
+//!   their deleted positions from what the source read of them.
 //! - [`indexer`] — splits the fetched chunks into compressed pages.
 //! - [`decompressor`] — decompresses each page.
 //! - [`range_cutter`] — collects each row group's pages and cuts its rows
@@ -15,7 +18,9 @@
 //! pipeline produced at `CREATE`/`ATTACH` time.
 
 mod fetching;
-pub use fetching::{RowGroupFetcherFactory, RowGroupInjectorFactory};
+pub use fetching::{InMemoryInjectorFactory, RowGroupFetcherFactory};
+
+pub(crate) mod deleted_positions;
 
 mod indexer;
 pub use indexer::IndexerFactory;

@@ -94,6 +94,11 @@ impl ArrayBuilder for BooleanBuilder {
         self.bits.expand_present(rows, present, presence, first_bit);
     }
 
+    fn retain_live(&mut self, live: &BooleanBuffer) {
+        self.pack_staged();
+        self.bits.retain_live(live);
+    }
+
     fn into_array(mut self, null_buffer: Option<Buffer>) -> ArrayRef {
         self.pack_staged();
         let len = self.bits.len();

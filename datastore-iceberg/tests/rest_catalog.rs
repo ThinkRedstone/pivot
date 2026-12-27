@@ -9,7 +9,7 @@
 mod support;
 use support::ReadLog;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -549,6 +549,27 @@ impl Harness {
         })
     }
 
+    /// The live delete files the delete manifests of `table`'s current
+    /// snapshot name.
+    fn list_delete_files(&self, namespace: &NamespaceIdent, table: &str) -> Vec<DataFile> {
+        let file_io = self.load(namespace, table).file_io().clone();
+        let manifest_list = self.manifest_list(namespace, table);
+        let delete_manifests = manifest_list
+            .entries()
+            .iter()
+            .filter(|manifest| manifest.content == ManifestContentType::Deletes);
+        self.block_on(async {
+            let mut delete_files = Vec::new();
+            for manifest in delete_manifests {
+                let input = file_io.new_input(&manifest.manifest_path).unwrap();
+                let manifest = Manifest::parse_avro(&input.read().await.unwrap()).unwrap();
+                let live = manifest.entries().iter().filter(|entry| entry.is_alive());
+                delete_files.extend(live.map(|entry| entry.data_file().clone()));
+            }
+            delete_files
+        })
+    }
+
     /// Run `sql` against the catalog with Spark, the reference Iceberg
     /// writer, in a container of its own: what an engine writing the table
     /// does, for the operations the iceberg crate's writer lacks. The catalog
@@ -557,6 +578,14 @@ impl Harness {
     /// a Docker volume that outlives the container, so only the first run on
     /// a machine downloads it.
     fn spark_sql(&self, sql: &str) {
+        self.query_spark(sql);
+    }
+
+    /// Run `sql` with Spark as [`spark_sql`](Self::spark_sql) does, and
+    /// hand back the rows its queries print, one line each, a row's
+    /// columns separated by tabs. Ivy prints where its settings come from
+    /// beside them, in a line that begins with `::`.
+    fn query_spark(&self, sql: &str) -> Vec<String> {
         let host_port = |uri: &str| {
             url::Url::parse(uri)
                 .unwrap()
@@ -635,6 +664,10 @@ impl Harness {
             "spark-sql failed:\n{}",
             String::from_utf8_lossy(&run.stderr_to_vec().unwrap())
         );
+        let printed = String::from_utf8(run.stdout_to_vec().unwrap()).unwrap();
+        let rows = printed.lines();
+        let rows = rows.filter(|line| !line.is_empty() && !line.starts_with("::"));
+        rows.map(str::to_string).collect()
     }
 
     /// Replace `table`'s current schema through the REST protocol, as an
@@ -1435,30 +1468,48 @@ fn a_table_spark_compacted_after_its_deletion_vectors_reads_the_rewritten_file()
     assert_eq!(int64_column(&counted, 0), [Some(7)]);
 }
 
-/// Spark deletes from a table of format version 2 by position-delete file,
-/// which is not a deletion vector: the datastore refuses the scan and the
-/// count alike, naming the delete file, rather than reading the deleted row.
+/// The orders with `ids`, each with a customer and an amount of its id.
+fn orders_with_ids(ids: &[i64]) -> RecordBatch {
+    let customers: Vec<String> = ids.iter().map(|id| format!("customer-{id}")).collect();
+    let customer_names: Vec<&str> = customers.iter().map(String::as_str).collect();
+    let amounts: Vec<f64> = ids.iter().map(|id| *id as f64).collect();
+    orders(ids, &customer_names, &amounts)
+}
+
+/// Spark deletes from a table of format version 2 by position-delete file: a
+/// first delete spans two data files and a second deletes again from the
+/// first file. The datastore leaves the deleted rows out of a scan, of the
+/// count and bounds, and of a late-materialized read.
 #[test]
-fn a_table_with_a_position_delete_file_is_refused() {
+fn rows_spark_deleted_by_position_delete_file_are_not_read() {
     let Some(harness) = harness() else { return };
     let namespace = harness.namespace("legacy", "orders", orders_schema());
-    harness.append(
-        &namespace,
-        "orders",
-        orders(&[1, 2, 3], &["ann", "bob", "cy"], &[1.0, 2.0, 3.0]),
-    );
+    let first_ids: Vec<i64> = (1..=10).collect();
+    harness.append_in_row_groups(&namespace, "orders", orders_with_ids(&first_ids), 4);
+    harness.append(&namespace, "orders", orders_with_ids(&[11, 12, 13, 14, 15]));
     harness.spark_sql(
         "ALTER TABLE legacy.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
-         DELETE FROM legacy.orders WHERE id = 2;",
+         DELETE FROM legacy.orders WHERE id IN (2, 5, 10, 12);
+         DELETE FROM legacy.orders WHERE id = 6;",
     );
     let (catalog, mut planner) = harness.pivot();
 
-    let scanned = harness.try_query(
+    let scanned = harness.query(
         &catalog,
         &mut planner,
         "SELECT id FROM legacy.orders ORDER BY id",
     );
-    let counted = harness.try_query(&catalog, &mut planner, "SELECT COUNT(*) FROM legacy.orders");
+    let counted = harness.query(&catalog, &mut planner, "SELECT COUNT(*) FROM legacy.orders");
+    let bounded = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT MIN(id), MAX(id) FROM legacy.orders",
+    );
+    let limited = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT customer FROM legacy.orders LIMIT 3",
+    );
 
     assert_eq!(
         harness
@@ -1467,12 +1518,328 @@ fn a_table_with_a_position_delete_file_is_refused() {
             .format_version(),
         FormatVersion::V2
     );
-    for error in [scanned.unwrap_err(), counted.unwrap_err()] {
-        assert!(
-            error.contains("is not a deletion vector") && error.contains(".parquet"),
-            "{error}"
-        );
+    assert_eq!(
+        int64_column(&scanned, 0),
+        [1, 3, 4, 7, 8, 9, 11, 13, 14, 15].map(Some)
+    );
+    assert_eq!(int64_column(&counted, 0), [Some(10)]);
+    assert_eq!(int64_column(&bounded, 0), [Some(1)]);
+    assert_eq!(int64_column(&bounded, 1), [Some(15)]);
+    let limited = string_column(&limited, 0);
+    assert_eq!(limited.len(), 3);
+    for customer in limited.into_iter().flatten() {
+        let deleted = ["2", "5", "6", "10", "12"].map(|id| format!("customer-{id}"));
+        assert!(!deleted.contains(&customer), "{customer} was deleted");
     }
+}
+
+/// A position-delete file deletes only from the data files its commit saw:
+/// rows appended after Spark's delete, one of them under the deleted id,
+/// have a higher sequence number and are all read.
+#[test]
+fn rows_appended_after_a_position_delete_are_read() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("reinserted", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders_with_ids(&[1, 2, 3]));
+    harness.spark_sql(
+        "ALTER TABLE reinserted.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         DELETE FROM reinserted.orders WHERE id = 2;",
+    );
+    harness.append(&namespace, "orders", orders_with_ids(&[2, 4]));
+    let (catalog, mut planner) = harness.pivot();
+
+    let scanned = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM reinserted.orders ORDER BY id",
+    );
+    let counted = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT COUNT(*) FROM reinserted.orders",
+    );
+
+    assert_eq!(int64_column(&scanned, 0), [1, 2, 3, 4].map(Some));
+    assert_eq!(int64_column(&counted, 0), [Some(4)]);
+}
+
+/// Spark SQL that registers the harness's catalog once more, as `name`: a
+/// client of its own, which plans from a table as it last loaded it.
+fn register_catalog_again(name: &str) -> String {
+    let settings = [
+        "type",
+        "uri",
+        "io-impl",
+        "s3.endpoint",
+        "s3.path-style-access",
+        "s3.access-key-id",
+        "s3.secret-access-key",
+        "client.region",
+    ];
+    let copied: String = settings
+        .iter()
+        .map(|setting| {
+            let copied = format!("${{system:spark.sql.catalog.c.{setting}}}");
+            format!("SET `spark.sql.catalog.{name}.{setting}`=`{copied}`;")
+        })
+        .collect();
+    format!("SET spark.sql.catalog.{name}=org.apache.iceberg.spark.SparkCatalog;{copied}")
+}
+
+/// Two Spark clients delete the same row of a format version 2 table, the
+/// second planning from the table as it was before the first committed, so
+/// each writes a position-delete file holding the row's position. Spark then
+/// rewrites the two as one file, whose entry counts a row more than the file
+/// deletes, and reads the table without the one row. So does the datastore,
+/// which counts the rows it reads.
+#[test]
+fn a_position_spark_rewrote_from_two_delete_files_into_one_is_deleted_once() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("deleted_twice", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders_with_ids(&[1, 2, 3]));
+    harness.spark_sql(&format!(
+        "{}
+         ALTER TABLE deleted_twice.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         SELECT count(*) FROM second.deleted_twice.orders;
+         DELETE FROM deleted_twice.orders WHERE id = 2;
+         DELETE FROM second.deleted_twice.orders WHERE id = 2;
+         CALL second.system.rewrite_position_delete_files(
+             table => 'deleted_twice.orders', options => map('rewrite-all', 'true'));
+         SELECT assert_true(count(*) = 2) FROM second.deleted_twice.orders;",
+        register_catalog_again("second")
+    ));
+    let (catalog, mut planner) = harness.pivot();
+
+    let delete_files = harness.list_delete_files(&namespace, "orders");
+    let scanned = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM deleted_twice.orders ORDER BY id",
+    );
+    let counted = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT COUNT(*) FROM deleted_twice.orders",
+    );
+
+    let counted_positions: Vec<u64> = delete_files.iter().map(DataFile::record_count).collect();
+    assert_eq!(counted_positions, [2]);
+    assert_eq!(int64_column(&scanned, 0), [1, 3].map(Some));
+    assert_eq!(int64_column(&counted, 0), [Some(2)]);
+}
+
+/// A table with a position-delete file is counted by a scan, which reads
+/// the file, and with no scan once one cached the rows the file deletes. The
+/// position Spark's rewrite names twice is counted once either way.
+#[test]
+fn a_position_deleted_twice_is_counted_once_with_no_scan_after_a_scan_cached_the_deleted_rows() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("counted_twice", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders_with_ids(&[1, 2, 3]));
+    harness.spark_sql(&format!(
+        "{}
+         ALTER TABLE counted_twice.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         SELECT count(*) FROM second.counted_twice.orders;
+         DELETE FROM counted_twice.orders WHERE id = 2;
+         DELETE FROM second.counted_twice.orders WHERE id = 2;
+         CALL second.system.rewrite_position_delete_files(
+             table => 'counted_twice.orders', options => map('rewrite-all', 'true'));",
+        register_catalog_again("second")
+    ));
+    let (catalog, mut planner) = harness.pivot();
+    let count = "SELECT COUNT(*) FROM counted_twice.orders";
+
+    let uncounted = bind_orders(&catalog, "counted_twice").row_count().unwrap();
+    let scanned = harness.query(&catalog, &mut planner, count);
+    let counted = bind_orders(&catalog, "counted_twice").row_count().unwrap();
+    let repeated = harness.query(&catalog, &mut planner, count);
+
+    assert_eq!(uncounted, None);
+    assert_eq!(int64_column(&scanned, 0), [Some(2)]);
+    assert_eq!(counted, Some(2));
+    assert_eq!(int64_column(&repeated, 0), [Some(2)]);
+}
+
+/// Spark writes one position-delete file per data file it deletes from, and
+/// bounds the file's path column by that data file alone. A scan whose
+/// filter rules a data file out applies the delete file of each file it
+/// does read.
+#[test]
+fn a_filtered_scan_applies_the_position_delete_file_bounded_to_each_file_it_reads() {
+    /// The field id the spec reserves for a position-delete file's path
+    /// column.
+    const FILE_PATH_FIELD_ID: i32 = 2147483546;
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("bounded", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders_with_ids(&[1, 2, 3]));
+    harness.append(&namespace, "orders", orders_with_ids(&[4, 5, 6]));
+    harness.spark_sql(
+        "ALTER TABLE bounded.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         DELETE FROM bounded.orders WHERE id IN (2, 5);",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let delete_files = harness.list_delete_files(&namespace, "orders");
+    let low = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM bounded.orders WHERE id <= 3 ORDER BY id",
+    );
+    let high = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM bounded.orders WHERE id > 3 ORDER BY id",
+    );
+
+    let mut named_data_files: Vec<_> = delete_files
+        .iter()
+        .map(|file| {
+            let lowest = &file.lower_bounds()[&FILE_PATH_FIELD_ID];
+            assert_eq!(lowest, &file.upper_bounds()[&FILE_PATH_FIELD_ID]);
+            lowest.to_string()
+        })
+        .collect();
+    named_data_files.dedup();
+    assert_eq!(named_data_files.len(), 2);
+    assert_eq!(int64_column(&low, 0), [1, 3].map(Some));
+    assert_eq!(int64_column(&high, 0), [4, 6].map(Some));
+}
+
+/// A customer and an id of each row of an `orders` table, in the order of
+/// the ids.
+type CustomerIds = Vec<(Option<String>, Option<i64>)>;
+
+/// The table `orders` of the format version `format_version`, partitioned by
+/// customer in a namespace `name` of its own, as Spark leaves it: it deletes
+/// a row, partitions the table by the tens of `id` as well, inserts again,
+/// and deletes a row of a file written under each of the two specs, one of
+/// them from the file it deleted from before. With the namespace, the rows
+/// Spark reads of the table afterwards.
+fn delete_with_spark_under_two_partition_specs(
+    harness: &Harness,
+    name: &str,
+    format_version: &str,
+) -> (NamespaceIdent, CustomerIds) {
+    let by_customer = UnboundPartitionSpec::builder()
+        .with_spec_id(0)
+        .add_partition_field(2, "customer", Transform::Identity)
+        .unwrap()
+        .build();
+    let format_version = ("format-version".to_string(), format_version.to_string());
+    let creation = TableCreation::builder()
+        .name("orders".to_string())
+        .schema(orders_schema())
+        .partition_spec(by_customer)
+        .properties(HashMap::from([format_version]))
+        .build();
+    let namespace = harness.namespace_for(name, creation);
+    let printed = harness.query_spark(&format!(
+        "ALTER TABLE {name}.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         INSERT INTO {name}.orders VALUES
+             (1, 'ann', 1.0D), (2, 'ann', 2.0D), (3, 'bob', 3.0D), (4, 'bob', 4.0D), (5, 'cy', 5.0D);
+         DELETE FROM {name}.orders WHERE id = 2;
+         ALTER TABLE {name}.orders ADD PARTITION FIELD truncate(10, id);
+         INSERT INTO {name}.orders VALUES
+             (11, 'ann', 1.0D), (12, 'bob', 2.0D), (13, 'bob', 3.0D), (14, 'cy', 4.0D);
+         DELETE FROM {name}.orders WHERE id IN (1, 4, 12);
+         SELECT customer, id FROM {name}.orders ORDER BY id;"
+    ));
+    let rows = printed.iter().map(|row| {
+        let (customer, id) = row.split_once('\t').expect("a customer and an id");
+        (Some(customer.to_string()), Some(id.parse().unwrap()))
+    });
+    (namespace, rows.collect())
+}
+
+/// The partition specs the delete manifests that hold a live file of
+/// `orders` in `namespace` were written under, and the formats of those
+/// files.
+fn list_delete_specs_and_formats(
+    harness: &Harness,
+    namespace: &NamespaceIdent,
+) -> (BTreeSet<i32>, BTreeSet<String>) {
+    let manifest_list = harness.manifest_list(namespace, "orders");
+    let delete_manifests = manifest_list.entries().iter().filter(|manifest| {
+        manifest.content == ManifestContentType::Deletes
+            && (manifest.has_added_files() || manifest.has_existing_files())
+    });
+    let spec_ids = delete_manifests.map(|manifest| manifest.partition_spec_id);
+    let delete_files = harness.list_delete_files(namespace, "orders");
+    let formats = delete_files
+        .iter()
+        .map(|file| file.file_format().to_string());
+    (spec_ids.collect(), formats.collect())
+}
+
+/// What Pivot reads of the `orders` table of the namespace `name`: its rows,
+/// the ids of the customer `bob`, whose files are in a partition of each of
+/// the table's specs, and the count of its rows.
+fn read_orders_by_partition(harness: &Harness, name: &str) -> (CustomerIds, Vec<Option<i64>>, i64) {
+    let (catalog, mut planner) = harness.pivot();
+    let mut query = |sql: String| harness.query(&catalog, &mut planner, &sql);
+    let scanned = query(format!(
+        "SELECT customer, id FROM {name}.orders ORDER BY id"
+    ));
+    let of_bob = query(format!(
+        "SELECT id FROM {name}.orders WHERE customer = 'bob' ORDER BY id"
+    ));
+    let counted = query(format!("SELECT COUNT(*) FROM {name}.orders"));
+    let customers = string_column(&scanned, 0).into_iter();
+    (
+        customers.zip(int64_column(&scanned, 1)).collect(),
+        int64_column(&of_bob, 0),
+        int64_column(&counted, 0)[0].unwrap(),
+    )
+}
+
+/// The ids among `rows` of the customer `bob`.
+fn list_ids_of_bob(rows: &CustomerIds) -> Vec<Option<i64>> {
+    let of_bob = rows
+        .iter()
+        .filter(|(customer, _)| customer.as_deref() == Some("bob"));
+    of_bob.map(|(_, id)| *id).collect()
+}
+
+/// Spark files a position-delete file under the partition of the data file
+/// it deletes from, in a delete manifest of that file's spec, also once the
+/// table is written under another spec. A scan applies to each data file
+/// the delete files of its own partition: it reads the rows Spark reads.
+#[test]
+fn position_deletes_spark_wrote_under_two_partition_specs_leave_the_rows_spark_reads() {
+    let Some(harness) = harness() else { return };
+    let (namespace, spark_rows) =
+        delete_with_spark_under_two_partition_specs(&harness, "pd_specs", "2");
+
+    let (scanned, of_bob, counted) = read_orders_by_partition(&harness, "pd_specs");
+
+    let (delete_specs, delete_formats) = list_delete_specs_and_formats(&harness, &namespace);
+    assert_eq!(delete_specs, BTreeSet::from([0, 1]));
+    assert_eq!(delete_formats, BTreeSet::from(["parquet".to_string()]));
+    assert_eq!(spark_rows.len(), 5);
+    assert_eq!(scanned, spark_rows);
+    assert_eq!(of_bob, list_ids_of_bob(&spark_rows));
+    assert_eq!(counted, 5);
+}
+
+/// Spark files a deletion vector under the partition of its data file, in a
+/// delete manifest of that file's spec, also when it writes the vector once
+/// the table is written under another spec. A scan applies to each data
+/// file the vector of its own partition: it reads the rows Spark reads.
+#[test]
+fn deletion_vectors_spark_wrote_under_two_partition_specs_leave_the_rows_spark_reads() {
+    let Some(harness) = harness() else { return };
+    let (namespace, spark_rows) =
+        delete_with_spark_under_two_partition_specs(&harness, "dv_specs", "3");
+
+    let (scanned, of_bob, counted) = read_orders_by_partition(&harness, "dv_specs");
+
+    let (delete_specs, delete_formats) = list_delete_specs_and_formats(&harness, &namespace);
+    assert_eq!(delete_specs, BTreeSet::from([0, 1]));
+    assert_eq!(delete_formats, BTreeSet::from(["puffin".to_string()]));
+    assert_eq!(spark_rows.len(), 5);
+    assert_eq!(scanned, spark_rows);
+    assert_eq!(of_bob, list_ids_of_bob(&spark_rows));
+    assert_eq!(counted, 5);
 }
 
 #[test]

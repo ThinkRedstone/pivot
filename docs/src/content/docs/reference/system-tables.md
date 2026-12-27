@@ -142,6 +142,7 @@ it.
 | `pinned` | Working memory held by a running query or merge, such as a hash table or a sort run. Released when the work finishes. |
 | `compressed_cache` | Caching file bytes as they were read from storage. |
 | `decompressed_cache` | Caching decoded data pages. |
+| `deleted_rows_cache` | Caching which rows of a data file a table's row-level deletes removed. |
 
 ```sql
 -- How the buffer pool is used

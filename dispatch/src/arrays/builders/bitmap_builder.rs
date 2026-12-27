@@ -1,5 +1,6 @@
-use arrow_buffer::Buffer;
+use arrow_buffer::{BooleanBuffer, Buffer};
 
+use crate::arrays::retain_live_bits;
 use crate::memory::{SlabAllocator, SlabBuffer};
 
 /// Something bits are appended to, least significant bit first. The parquet
@@ -107,6 +108,13 @@ impl BitmapBuilder {
             row = out;
         }
         self.len = start + rows;
+    }
+
+    /// Keeps the bits whose bit of `live` is set, one bit per bit held, in
+    /// their order.
+    pub fn retain_live(&mut self, live: &BooleanBuffer) {
+        assert_eq!(self.len, live.len(), "one live bit per bit held");
+        self.len = retain_live_bits(self.bytes_mut(), live);
     }
 
     /// Hand the bitmap to Arrow as a zero-copy slab-backed [`Buffer`].

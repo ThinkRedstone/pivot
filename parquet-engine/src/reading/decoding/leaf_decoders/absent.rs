@@ -68,6 +68,18 @@ impl LeafDecoder for AbsentLeafDecoder {
         Ok(null_array_on_slabs(allocator, &self.data_type, size))
     }
 
+    fn read_live(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        live: &BooleanBuffer,
+    ) -> Result<ArrayRef> {
+        Ok(null_array_on_slabs(
+            allocator,
+            &self.data_type,
+            live.count_set_bits(),
+        ))
+    }
+
     /// The column holds no value, so no constant can ever match; the query's
     /// own `Filter` rejects every row, which needs no help from here.
     fn set_eq_constant(&mut self, _value: &Scalar<ArrayRef>) {}

@@ -150,8 +150,10 @@ query that reads one fails when it is planned, naming the column; queries
 over the table's other columns run as usual. An `INSERT` or `COPY` into a
 table with such a column is refused.
 
-Format version 3 deletion vectors are supported. A table carrying any other
-kind of delete file is refused rather than read with the deleted rows present.
+Row-level deletes are applied when they are format version 3 deletion vectors
+or Parquet position-delete files. A table carrying an equality-delete file, or
+a position-delete file in another format, is refused rather than read with the
+deleted rows present. A delete file that cannot be read fails the query.
 
 If the catalog becomes unreachable, the datastore keeps serving the tables it
 last loaded and retries on the next [refresh](#refresh).

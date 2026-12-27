@@ -10,9 +10,10 @@
 //! to be gone. The pin drop's `Release` and `try_write`'s `Acquire` are the
 //! happens-before, so the lists need no lock.
 //!
-//! A list may hold stale keys: an entry that was dropped another way, lost a
-//! duplicate-insert race, or whose build failed after its slabs were carved.
-//! The evictor filters them by checking each key against the map.
+//! A list may hold stale keys: an entry that was dropped another way, that
+//! another entry took the key from, or whose build failed after its slabs
+//! were carved. The evictor filters them by checking each key against the
+//! map.
 
 use std::cell::UnsafeCell;
 

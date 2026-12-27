@@ -62,7 +62,8 @@ impl ParquetBackedTable for BoundIcebergTable {
     }
 
     /// The data files' rows less those their deletion vectors delete, read
-    /// from the manifests.
+    /// from the manifests; unknown when the table has a position-delete
+    /// file.
     fn count_rows(&self) -> Option<i64> {
         self.table.count_live_rows()
     }

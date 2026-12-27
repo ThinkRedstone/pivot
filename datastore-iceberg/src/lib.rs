@@ -63,9 +63,11 @@
 //! the same table, read the same way, finds it, whichever entry it was
 //! built from. A scan selects its files through the parts the data
 //! manifests that hold a file of the partitions its filters keep are cut
-//! into, by partition and by column; the parts are held in that cache, so
-//! a manifest one query parsed for a partition is parsed by none after it
-//! while the cache holds them. A query's binding takes the row groups of
+//! into, by partition and by column, and finds the delete files of those
+//! partitions through the parts the delete manifests are cut into, by
+//! partition; the parts are held in that cache, so a manifest one query
+//! parsed for a partition is parsed by none after it while the cache holds
+//! them. A query's binding takes the row groups of
 //! the files it selects
 //! and keeps them for as long as its plan is kept. A file's footer is read
 //! and parsed for the first binding that selects the file, through the
@@ -93,10 +95,19 @@
 //! whole objects over the io_uring ring ([`object_storage::load_objects`]),
 //! and deletion vectors as their blob's range of its Puffin file, so they
 //! pass through the compressed cache and the disk cache exactly as data
-//! does: a restarted server finds them on local disk. A filtered query reads
-//! only the footers of the files whose partition values and column bounds
-//! admit its predicates, and only the delete manifests whose partition
-//! summaries do. Data files are Parquet, read by the same engine that reads
+//! does: a restarted server finds them on local disk. Position-delete files
+//! are Parquet, read by the engine like a data file. Which delete files apply
+//! to a data file is decided when a scan is selected, from what the delete
+//! manifests list of the file's partition, with no delete file read; the
+//! positions a deletion vector or a position-delete file deletes are read
+//! by the scan when it reaches a data file they may delete from, and held
+//! only while it reads the file's row groups. A position-delete file that
+//! may name several data files is read once for each of them. A filtered
+//! query reads only the footers of the files whose partition values and
+//! column bounds
+//! admit its predicates, and of the delete manifests whose partition
+//! summaries do, the delete files of the partitions it reads a data file
+//! of. Data files are Parquet, read by the same engine that reads
 //! every other datastore, with row-group pruning, late materialization and
 //! dynamic filters. Columns are matched to each file by Parquet field id, so renamed
 //! columns read correctly and a column added after a file was written reads
@@ -133,8 +144,9 @@
 //!
 //! A table is refused, with an error naming the reason, rather than served
 //! partially or wrongly: encryption, a snapshot that carries delete files
-//! other than deletion vectors (position-delete and equality-delete files are
-//! not applied), data files that are not Parquet, and a column whose Iceberg
+//! other than deletion vectors and Parquet position-delete files
+//! (equality-delete files are not applied), data files that are not Parquet,
+//! and a column whose Iceberg
 //! type has no Pivot type or whose initial default would require synthesizing
 //! values for older files.
 
@@ -825,6 +837,7 @@ impl DatastoreTransaction for IcebergTransaction {
         Ok(Some(Box::new(ParquetTableBinding::new(
             reference,
             BoundIcebergTable::new(table, self.staged.queue()),
+            self.datastore.dispatcher.clone(),
         ))))
     }
 

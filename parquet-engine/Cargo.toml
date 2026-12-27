@@ -31,7 +31,6 @@ uuid = { version = "1", features = ["v4"] }
 ahash = { workspace = true }
 # The custom stats a scan reports about its row groups for live stats.
 serde_json = { workspace = true }
-roaring = { workspace = true }
 snap = { workspace = true }
 # LZ4_RAW page decompression (the fork with scattered decode).
 lz4_flex = { workspace = true }
@@ -50,6 +49,7 @@ parquet-variant = { workspace = true }
 parquet-variant-compute = { workspace = true }
 parquet-variant-json = { workspace = true }
 tempfile = { workspace = true }
+roaring = { workspace = true }
 core_affinity = { workspace = true }
 tracing-subscriber = { workspace = true }
 criterion = { workspace = true }

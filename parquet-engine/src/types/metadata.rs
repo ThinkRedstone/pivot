@@ -9,15 +9,17 @@
 //! decompressor to locate pages on disk.
 
 use crate::thrift::general::CompressionCodec;
+use crate::types::deletes::DataFileDeletes;
+use crate::types::deletion_bitmap::DeletionBitmap;
 use crate::types::leaves::{plan_leaves, resolve_output_reads};
 use crate::types::page_locations::{LeafPages, PageLocation};
 use crate::types::table::ParquetTable;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, ArrowNativeTypeOp, Scalar, downcast_primitive_array};
+use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, SchemaRef};
 use dispatch::Projection;
 use dispatch::io::OpenFile;
-use roaring::RoaringTreemap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -239,13 +241,16 @@ pub struct RowGroupMetadata {
     /// The position in the file of this row group's first row: how many rows
     /// the row groups before it hold.
     pub file_row_offset: u64,
-    /// The rows a table format's row-level deletes removed from the file, by
-    /// position in the file, shared as decoded by every row group of the
-    /// file that may hold any; `None` for a row group holding none. The file
-    /// still holds them: the scan decodes them and drops them before a batch
-    /// leaves the decoder, and a count or bound read from the footer
-    /// discounts them.
-    pub deleted_rows: Option<Arc<RoaringTreemap>>,
+    /// How many rows the file holds in all its row groups, deleted ones
+    /// included.
+    pub file_row_count: u64,
+    /// Where the rows a table format's row-level deletes removed from the
+    /// file are stored, shared by every row group of the file; `None` for a
+    /// row group of a file with none. The file still holds the rows: a scan
+    /// reads their positions when it reaches the file, decodes the rows and
+    /// drops them before a batch leaves the decoder, and a bound read from
+    /// the footer is no bound of a row group that may hold any.
+    pub deletes: Option<Arc<DataFileDeletes>>,
     /// Index of this row group within its Parquet file. Note that this should
     /// not be conflated with the row group's *global* index, which is simply
     /// its position in the table's flat `row_groups` list.
@@ -278,57 +283,9 @@ impl RowGroupMetadata {
         })
     }
 
-    /// How many of this row group's rows a scan returns: those not deleted.
-    pub fn live_rows(&self) -> i64 {
-        self.num_rows - self.count_deleted_in(0..self.num_rows as u32) as i64
-    }
-
     /// This row group's rows as positions in the file.
     pub fn file_positions(&self) -> Range<u64> {
         self.file_row_offset..self.file_row_offset + self.num_rows as u64
-    }
-
-    /// How many of this row group's `rows` are deleted.
-    pub fn count_deleted_in(&self, rows: Range<u32>) -> u64 {
-        self.deleted_rows.as_ref().map_or(0, |deleted| {
-            deleted.range_cardinality(self.file_positions_of(rows))
-        })
-    }
-
-    /// The deleted rows among this row group's `rows`, ascending. The treemap
-    /// keeps a 32-bit bitmap per block of `1 << 32` positions, so the rows
-    /// are walked block by block.
-    pub fn deleted_rows_in(&self, rows: Range<u32>) -> impl Iterator<Item = u32> + '_ {
-        const BLOCK: u64 = 1 << 32;
-        let file_row_offset = self.file_row_offset;
-        let positions = self.file_positions_of(rows);
-        let (start, end) = (positions.start, positions.end);
-        self.deleted_rows
-            .iter()
-            .flat_map(|deleted| deleted.bitmaps())
-            .map(|(block, bitmap)| (block as u64 * BLOCK, bitmap))
-            .filter(move |(block, _)| *block < end && block + BLOCK > start)
-            .flat_map(move |(block, bitmap)| {
-                let first = start.max(block) - block;
-                let last = end.min(block + BLOCK) - 1 - block;
-                bitmap
-                    .range(first as u32..=last as u32)
-                    .map(move |position| (block + position as u64 - file_row_offset) as u32)
-            })
-    }
-
-    /// Whether this row group's `row` is deleted.
-    pub fn is_deleted(&self, row: u32) -> bool {
-        debug_assert!((row as i64) < self.num_rows);
-        self.deleted_rows
-            .as_ref()
-            .is_some_and(|deleted| deleted.contains(self.file_row_offset + row as u64))
-    }
-
-    /// This row group's `rows` as positions in the file.
-    fn file_positions_of(&self, rows: Range<u32>) -> Range<u64> {
-        debug_assert!(rows.end as i64 <= self.num_rows);
-        self.file_row_offset + rows.start as u64..self.file_row_offset + rows.end as u64
     }
 
     /// This row group's statistics for the top-level column `column`, if the
@@ -407,6 +364,21 @@ struct ReadRequest {
     closed: AtomicBool,
 }
 
+/// What a read of a row group knows of the rows deleted from its file.
+#[derive(Clone)]
+enum DeletedRows {
+    /// None of the rows read is deleted.
+    None,
+    /// The file's deleted positions are still to be read.
+    Unread,
+    /// The file's deleted positions, all read.
+    Read(Arc<DeletionBitmap>),
+    /// The file's deleted positions are still to be read and stay so: how
+    /// many of the row group's rows count as live is known, and which rows
+    /// they are is not.
+    Counted { live_rows: u64 },
+}
+
 /// Row-group metadata augmented with per-query filtering state.
 ///
 /// Wraps a shared [`RowGroupMetadata`] and the [`RowSelection`] describing
@@ -419,8 +391,13 @@ pub struct QueryRowGroupMetadata {
     selection: RowSelection,
     /// The table columns read through this metadata.
     projection: Arc<Projection>,
+    /// The rows deleted from the file, held for as long as the row group is
+    /// read.
+    deleted_rows: DeletedRows,
     /// The row group's global index — its position in the table's flat
     /// `row_groups` list, which is how the materializer addresses it back.
+    /// A row group of a delete file holds the delete file's id here, which
+    /// the stage that collects its positions looks the delete file up by.
     pub row_group_index: usize,
     /// Position in the producer's request queue when reads share a release order.
     /// Ordinary scans have no release order and ignore this field.
@@ -430,16 +407,26 @@ pub struct QueryRowGroupMetadata {
 
 impl QueryRowGroupMetadata {
     /// Read the projected columns and selected rows of row group `index`.
+    /// A read of every row or of a range of rows of a file with deletes
+    /// [awaits its deleted positions](Self::awaits_deleted_rows). A
+    /// selection of row indices is of rows that already passed a read of
+    /// every row, so none of them is deleted.
     pub fn new(
         table: &ParquetTable,
         index: usize,
         selection: RowSelection,
         projection: Arc<Projection>,
     ) -> Self {
+        let row_group_metadata = table.row_groups[index].clone();
+        let deleted_rows = match (&row_group_metadata.deletes, &selection) {
+            (None, _) | (_, RowSelection::Indices(_)) => DeletedRows::None,
+            (Some(_), RowSelection::All | RowSelection::Range(_)) => DeletedRows::Unread,
+        };
         Self {
-            row_group_metadata: table.row_groups[index].clone(),
+            row_group_metadata,
             selection,
             projection,
+            deleted_rows,
             row_group_index: index,
             request_number: 0,
             request: Arc::default(),
@@ -459,6 +446,96 @@ impl QueryRowGroupMetadata {
 
     pub(crate) fn mark_closed(&self) {
         self.request.closed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the positions deleted from this row group's file are still to
+    /// be read before its rows are.
+    pub fn awaits_deleted_rows(&self) -> bool {
+        matches!(self.deleted_rows, DeletedRows::Unread)
+    }
+
+    /// This row group, which awaits its file's deleted positions, as one
+    /// that emits `live_rows` rows with none of those positions read: for a
+    /// scan that emits no column and is not asked which rows it emits.
+    pub fn with_counted_live_rows(mut self, live_rows: u64) -> Self {
+        assert!(
+            self.awaits_deleted_rows(),
+            "a row group's live rows are counted in place of reading its file's deleted positions"
+        );
+        self.deleted_rows = DeletedRows::Counted { live_rows };
+        self
+    }
+
+    /// Hold `deleted`, every position deleted from this row group's file,
+    /// for as long as the row group is read. A row group none of them falls
+    /// in holds nothing.
+    pub fn hold_deleted_rows(&mut self, deleted: &Arc<DeletionBitmap>) {
+        self.deleted_rows = if deleted.any_deleted_in(self.row_group_metadata.file_positions()) {
+            DeletedRows::Read(deleted.clone())
+        } else {
+            DeletedRows::None
+        };
+    }
+
+    /// The deleted positions of the file, when any may fall in this row
+    /// group.
+    fn deleted_positions(&self) -> Option<&DeletionBitmap> {
+        match &self.deleted_rows {
+            DeletedRows::None => None,
+            DeletedRows::Read(deleted) => Some(deleted),
+            DeletedRows::Unread => {
+                panic!("a row group's rows are read once its file's deleted positions are")
+            }
+            DeletedRows::Counted { .. } => {
+                panic!("which rows of a row group are deleted is not known where they are counted")
+            }
+        }
+    }
+
+    /// Whether any of the file's deleted positions may fall in this row
+    /// group.
+    pub fn may_hold_deleted_rows(&self) -> bool {
+        self.deleted_positions().is_some()
+    }
+
+    /// How many of this row group's rows a scan returns: those not deleted.
+    pub fn live_rows(&self) -> i64 {
+        if let DeletedRows::Counted { live_rows } = self.deleted_rows {
+            return live_rows as i64;
+        }
+        self.num_rows() - self.count_deleted_in(0..self.num_rows() as u32) as i64
+    }
+
+    /// How many of this row group's `rows` are deleted.
+    fn count_deleted_in(&self, rows: Range<u32>) -> u64 {
+        self.deleted_positions().map_or(0, |deleted| {
+            deleted.count_deleted_in(self.file_positions_of(rows))
+        })
+    }
+
+    /// The deleted rows among this row group's `rows`, ascending.
+    pub fn deleted_rows_in(&self, rows: Range<u32>) -> impl Iterator<Item = u32> + '_ {
+        let file_row_offset = self.row_group_metadata.file_row_offset;
+        let positions = self.file_positions_of(rows);
+        self.deleted_positions()
+            .into_iter()
+            .flat_map(move |deleted| deleted.list_deleted_in(positions.clone()))
+            .map(move |position| (position - file_row_offset) as u32)
+    }
+
+    /// One bit per row of this row group's `rows`, set for the rows left
+    /// live, when any of them is deleted.
+    pub fn live_rows_in(&self, rows: Range<u32>) -> Option<BooleanBuffer> {
+        let positions = self.file_positions_of(rows);
+        self.deleted_positions()
+            .and_then(|deleted| deleted.live_rows_in(positions))
+    }
+
+    /// This row group's `rows` as positions in the file.
+    fn file_positions_of(&self, rows: Range<u32>) -> Range<u64> {
+        debug_assert!(rows.end as i64 <= self.num_rows());
+        let file_row_offset = self.row_group_metadata.file_row_offset;
+        file_row_offset + rows.start as u64..file_row_offset + rows.end as u64
     }
 
     /// The rows read through this metadata.
@@ -533,6 +610,7 @@ impl QueryRowGroupMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::read_bitmap_of;
     use arrow_schema::{DataType, Field, Fields, Schema};
 
     fn chunk_of(total_compressed_size: i64) -> ColumnChunkMeta {
@@ -578,24 +656,26 @@ mod tests {
     }
 
     #[test]
-    fn a_row_group_straddling_a_treemap_block_sees_its_rows_from_both_sides() {
-        const BLOCK: u64 = 1 << 32;
-        let row_group = RowGroupMetadata {
+    fn a_row_group_starting_inside_a_word_sees_only_its_own_deleted_rows() {
+        let table = ParquetTable::new(vec![Arc::new(RowGroupMetadata {
             num_rows: 6,
-            file_row_offset: BLOCK - 2,
-            deleted_rows: Some(Arc::new(RoaringTreemap::from_iter([
-                BLOCK - 1,
-                BLOCK + 1,
-                BLOCK + 5,
-            ]))),
+            file_row_offset: 62,
+            file_row_count: 68,
             ..(*crate::test_utils::dummy_row_group()).clone()
-        };
+        })]);
+        let mut row_group = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
+        let deleted_from_file = read_bitmap_of(&[61, 63, 65, 68].into_iter().collect());
+        row_group.hold_deleted_rows(&Arc::new(deleted_from_file));
 
         let deleted: Vec<u32> = row_group.deleted_rows_in(0..6).collect();
+        let live = row_group.live_rows_in(0..6).unwrap();
 
         assert_eq!(deleted, vec![1, 3]);
         assert_eq!(row_group.live_rows(), 4);
         assert_eq!(row_group.count_deleted_in(2..6), 1);
-        assert!(row_group.is_deleted(3) && !row_group.is_deleted(2));
+        assert_eq!(
+            (0..6).map(|row| live.value(row)).collect::<Vec<_>>(),
+            [true, false, true, false, true, true]
+        );
     }
 }

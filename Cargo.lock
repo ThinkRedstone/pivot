@@ -3057,6 +3057,7 @@ dependencies = [
  "bytes",
  "catalog",
  "chrono",
+ "crc32fast",
  "dispatch",
  "futures",
  "hashbrown 0.17.1",

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{ArrowPrimitiveType, TimestampMicrosecondType};
 use arrow_array::{ArrayRef, RecordBatch, Scalar, TimestampMicrosecondArray};
-use arrow_buffer::ArrowNativeType;
+use arrow_buffer::{ArrowNativeType, BooleanBuffer};
 
 use super::{BuiltDictionary, SharedDictionary};
 use crate::reading::decoding::leaf_decoders::{
@@ -472,6 +472,18 @@ impl LeafDecoder for TimestampMicrosecondLeafDecoder {
 
     fn read(&mut self, allocator: &mut SlabAllocator, size: usize) -> Result<ArrayRef> {
         let array = self.inner.read(allocator, size)?;
+        Ok(Arc::new(attach_timestamp_timezone(
+            array,
+            self.timezone.clone(),
+        )))
+    }
+
+    fn read_live(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        live: &BooleanBuffer,
+    ) -> Result<ArrayRef> {
+        let array = self.inner.read_live(allocator, live)?;
         Ok(Arc::new(attach_timestamp_timezone(
             array,
             self.timezone.clone(),

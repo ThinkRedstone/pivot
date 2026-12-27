@@ -53,6 +53,24 @@ impl<T> MultiSlabBuffer<T> {
         elems_per_slab - index % elems_per_slab
     }
 
+    /// The `len` elements from element `index` on, as one slice: `index` counts
+    /// elements, as indexing the buffer does. As with indexing, the buffer does
+    /// not know which elements were written: the caller keeps to those.
+    ///
+    /// # Panics
+    ///
+    /// When the elements cross a slab boundary.
+    pub fn get_contiguous_slice(&self, index: usize, len: usize) -> &[T] {
+        if len == 0 {
+            return &[];
+        }
+        assert!(
+            len <= self.elements_left_in_slab(index),
+            "the {len} elements from {index} cross a slab boundary"
+        );
+        unsafe { std::slice::from_raw_parts(self.ptr_at_index(index), len) }
+    }
+
     /// Zero every backing slab, returning the buffer to its as-created state. Used
     /// to reuse a hash table's storage after its entries have been drained
     /// elsewhere, without reallocating from the slab pool.
@@ -119,6 +137,36 @@ mod tests {
         assert_eq!(buf.elements_left_in_slab(per_slab - 1), 1);
         assert_eq!(buf.elements_left_in_slab(per_slab), per_slab);
         assert_eq!(buf.elements_left_in_slab(per_slab + 3), per_slab - 3);
+    }
+
+    #[test]
+    fn a_contiguous_slice_holds_the_elements_asked_for() {
+        init_test_free_pool(4);
+        let mut alloc = SlabAllocator::new(true);
+        let per_slab = BUFFER_SIZE / size_of::<u64>();
+        let mut buf: MultiSlabBuffer<u64> = alloc.create_multi_slab_buffer(per_slab + 10, true);
+        buf[per_slab - 2] = 1;
+        buf[per_slab - 1] = 2;
+        buf[per_slab] = 3;
+
+        let up_to_the_slabs_end = buf.get_contiguous_slice(per_slab - 2, 2);
+        let within_the_next_slab = buf.get_contiguous_slice(per_slab, 3);
+        let of_no_element = buf.get_contiguous_slice(per_slab, 0);
+
+        assert_eq!(up_to_the_slabs_end, [1, 2]);
+        assert_eq!(within_the_next_slab, [3, 0, 0]);
+        assert!(of_no_element.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "cross a slab boundary")]
+    fn a_contiguous_slice_that_crosses_a_slab_boundary_is_refused() {
+        init_test_free_pool(4);
+        let mut alloc = SlabAllocator::new(true);
+        let per_slab = BUFFER_SIZE / size_of::<u64>();
+        let buf: MultiSlabBuffer<u64> = alloc.create_multi_slab_buffer(per_slab + 10, true);
+
+        buf.get_contiguous_slice(per_slab - 2, 5);
     }
 
     #[test]

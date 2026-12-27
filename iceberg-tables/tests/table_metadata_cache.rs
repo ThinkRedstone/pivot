@@ -7,8 +7,8 @@ use std::sync::Arc;
 use iceberg::spec::FormatVersion;
 use iceberg_tables::table_metadata_cache::{CachedPartKey, FooterSchema, TableMetadataCache};
 use iceberg_tables::test_support::{
-    build_text_partition, find_part, find_partitions_parts, store_empty_part,
-    store_unasked_empty_part,
+    build_text_partition, find_part, find_partitions_parts, store_empty_delete_files,
+    store_empty_part, store_unasked_empty_delete_files, store_unasked_empty_part,
 };
 use uuid::Uuid;
 
@@ -430,6 +430,84 @@ fn a_stored_part_is_found_where_it_was_stored_and_nowhere_else() {
         table.format_version,
         &locate_partitions("m")
     ));
+}
+
+#[test]
+fn the_delete_files_of_a_partition_are_found_where_they_were_stored_and_nowhere_else() {
+    let (cache, table) = (TableMetadataCache::new(u64::MAX), name_table("t", 0));
+    let is_held = |key: &CachedPartKey| {
+        let (table_id, format_version) = (table.table_id, table.format_version);
+        find_part(&cache, table_id, format_version, key)
+    };
+
+    store_empty_delete_files(
+        &cache,
+        table.table_id,
+        table.format_version,
+        &locate_files("m", "a"),
+    );
+
+    assert!(is_held(&locate_files("m", "a")));
+    assert!(!is_held(&locate_files("m", "b")));
+    assert!(!is_held(&locate_files("n", "a")));
+    assert!(!is_held(&locate_partitions("m")));
+}
+
+#[test]
+fn delete_files_nobody_asked_for_are_held_only_while_the_budget_has_room() {
+    let table = name_table("t", 0);
+    let (fits, over) = (locate_files("m", "a"), locate_files("m", "b"));
+    let two_parts = measure_held(|cache| {
+        store_parts(cache, &table, &["used"]);
+        store_unasked_empty_delete_files(cache, table.table_id, table.format_version, &fits);
+    });
+    let cache = TableMetadataCache::new(two_parts);
+    store_parts(&cache, &table, &["used"]);
+
+    let is_fitting_part_held =
+        store_unasked_empty_delete_files(&cache, table.table_id, table.format_version, &fits);
+    let is_part_over_held =
+        store_unasked_empty_delete_files(&cache, table.table_id, table.format_version, &over);
+
+    assert_eq!([is_fitting_part_held, is_part_over_held], [true, false]);
+    assert_eq!(
+        cache.list_manifest_parts(table.table_id, table.format_version, "m"),
+        [fits]
+    );
+    assert_eq!(hold_parts(&cache, &table, &["used"]), [true]);
+}
+
+#[test]
+fn removing_a_delete_manifest_removes_the_delete_files_held_of_it_and_leaves_their_room() {
+    let (cache, table) = (TableMetadataCache::new(u64::MAX), name_table("t", 0));
+    store_at(&cache, &table, &[locate_files("data", "a")]);
+    let free_bytes_before = cache.free_bytes();
+    store_at(&cache, &table, &[locate_partitions("deletes")]);
+    for partition in ["a", "b"] {
+        store_empty_delete_files(
+            &cache,
+            table.table_id,
+            table.format_version,
+            &locate_files("deletes", partition),
+        );
+    }
+
+    cache.remove_manifests(
+        table.table_id,
+        table.format_version,
+        ["deletes"].into_iter(),
+    );
+
+    assert!(
+        cache
+            .list_manifest_parts(table.table_id, table.format_version, "deletes")
+            .is_empty()
+    );
+    assert_eq!(cache.free_bytes(), free_bytes_before);
+    assert_eq!(
+        cache.list_manifest_parts(table.table_id, table.format_version, "data"),
+        [locate_files("data", "a")]
+    );
 }
 
 #[test]

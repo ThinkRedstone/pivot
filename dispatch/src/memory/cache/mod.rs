@@ -9,13 +9,13 @@
 //!                └─────────────────────┬─────────────────────┘
 //!                reclaim(id, slot) / reinforce siblings / clear
 //!                                      │
-//!        ┌─────────────────────────────┤
-//!        ▼                             ▼
-//!   CompressedCache              Cache<DecompressedPage>
-//!   raw file bytes,              bytes decompressed from
-//!   4 KB blocks, async fills     a compressed twin
-//!        │                             │
-//!        └───────── family "pages" ────┘
+//!        ┌─────────────────────────────┼─────────────────────────────┐
+//!        ▼                             ▼                             ▼
+//!   CompressedCache              Cache<DecompressedPage>       Cache<DeletedRows>
+//!   raw file bytes,              bytes decompressed from       a data file's deleted
+//!   4 KB blocks, async fills     a compressed twin             rows, roaring bytes
+//!        │                             │                             │
+//!        └───────── family "pages" ────┘                  family "deleted rows"
 //!
 //!   shared underneath:  FileMap (what is cached, per file)
 //!                       SlotTenants (what is in a slot)
@@ -38,6 +38,7 @@
 mod cached;
 pub mod compressed;
 mod decompressed_page;
+mod deleted_rows;
 mod derived_cache;
 mod family;
 mod file_map;
@@ -52,6 +53,7 @@ mod slot_tenants;
 pub use cached::Cached;
 pub use compressed::{CompressedCache, MissingExtent};
 pub use decompressed_page::{DecompressedPage, DecompressedPageMeta, PageCaches};
+pub use deleted_rows::{DeletedRows, DeletedRowsMeta, ObjectLocation, ObjectSlice};
 pub use derived_cache::{Cache, CacheKey, Segment};
 pub use family::FamilySpec;
 pub use fill::CacheFill;

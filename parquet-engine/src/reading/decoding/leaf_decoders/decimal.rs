@@ -33,6 +33,7 @@ use crate::reading::decoding::leaf_decoders::{
 use crate::thrift::headers::DictionaryPageHeader;
 use crate::types::metadata::ColumnChunkMeta;
 use crate::types::page::DecompressedPage;
+use arrow_buffer::BooleanBuffer;
 use dispatch::arrays::PrimitiveBuilder;
 use dispatch::memory::{
     MultiBufferReader, MultiSlabBuffer, ReaderPosition, SlabAllocator, SlabBuffer,
@@ -412,12 +413,16 @@ impl<T: DecimalCarrier, S: DecimalStorage> LeafDecoder for DecimalLeafDecoder<T,
 
     fn read(&mut self, allocator: &mut SlabAllocator, size: usize) -> Result<ArrayRef> {
         let array = self.inner.read(allocator, size)?;
-        let restamped = array
-            .as_primitive::<T>()
-            .clone()
-            .with_precision_and_scale(self.precision, self.scale)
-            .expect("the declared decimal shape was validated at footer parse");
-        Ok(Arc::new(restamped))
+        Ok(self.restamp(array))
+    }
+
+    fn read_live(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        live: &BooleanBuffer,
+    ) -> Result<ArrayRef> {
+        let array = self.inner.read_live(allocator, live)?;
+        Ok(self.restamp(array))
     }
 
     fn set_eq_constant(&mut self, value: &Scalar<ArrayRef>) {
@@ -426,6 +431,19 @@ impl<T: DecimalCarrier, S: DecimalStorage> LeafDecoder for DecimalLeafDecoder<T,
 
     fn fast_filter_record_batch(&self, batch: RecordBatch, column: usize) -> RecordBatch {
         self.inner.fast_filter_record_batch(batch, column)
+    }
+}
+
+impl<T: DecimalCarrier, S: DecimalStorage> DecimalLeafDecoder<T, S> {
+    /// `array`, decoded by the inner decoder, stamped with the column's
+    /// declared precision and scale.
+    fn restamp(&self, array: ArrayRef) -> ArrayRef {
+        let restamped = array
+            .as_primitive::<T>()
+            .clone()
+            .with_precision_and_scale(self.precision, self.scale)
+            .expect("the declared decimal shape was validated at footer parse");
+        Arc::new(restamped)
     }
 }
 

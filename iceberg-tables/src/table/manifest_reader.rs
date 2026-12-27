@@ -1,5 +1,7 @@
-//! What a plan reads of a table version's data manifests, through the parts
-//! of them the cache holds ([`manifest_parts`](crate::files::manifest_parts)).
+//! What a plan reads of a table version's manifests, through the parts of
+//! them the cache holds: of its data manifests
+//! ([`manifest_parts`](crate::files::manifest_parts)), and of its delete
+//! manifests ([`deletes`](crate::files::deletes)).
 //!
 //! A version is its manifest list, and a manifest never changes, so nothing
 //! here is brought from one version to the next: a manifest another version
@@ -24,6 +26,14 @@
 //! ([`ManifestReader::load_slices`]). Maintenance and a description ask
 //! by manifest instead, for everything a manifest lists
 //! ([`ManifestReader::load_manifests`]).
+//!
+//! A plan finds the delete files of its partitions the same way: it matches
+//! the delete manifests with the partitions it reads a data file of, and
+//! reads the delete files of the pairs that matched
+//! ([`ManifestReader::load_deletes`]). A delete manifest has no part by
+//! column, and a parse of one yields no part when one of its entries is
+//! refused, so a manifest a plan cannot apply fails every plan that parses
+//! it, whatever the cache holds.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -33,16 +43,18 @@ use object_storage::{FileRef, ObjectPath, load_objects};
 
 use super::{MANIFESTS_PER_READ, Table};
 use crate::Result;
+use crate::files::deletes::{CachedPartitionDeletes, build_partition_deletes};
 use crate::files::manifest_list::ListedManifest;
 use crate::files::manifest_parts::{
-    CachedColumnBounds, CachedPartitionFiles, GroupedManifest, ManifestPartitions, PartitionEntries,
+    CachedColumnBounds, CachedPartitionFiles, GroupedManifest, ManifestPartitions,
+    PartitionEntries, refuse_entries_not_parquet_data,
 };
 use crate::files::partition::Partition;
 use crate::files::pruning::{self, ComparedColumn};
 use crate::maintenance::compaction_input::{CompactionInput, SortColumns};
 use arrow_buffer::BooleanBuffer;
 use iceberg::expr::PredicateOperator;
-use iceberg::spec::Datum;
+use iceberg::spec::{Datum, ManifestContentType};
 use parquet_engine::BoundSide;
 
 /// The files of one partition in one manifest, with what a plan reads of
@@ -190,9 +202,13 @@ pub(super) type PartitionCheck<'w> = dyn FnMut(&Arc<Partition>) -> Result<bool> 
 /// for a partition the manifest holds no file of.
 type ManifestSlices = HashMap<Arc<Partition>, Option<Arc<PartitionSlice>>>;
 
-/// What one plan reads of a table version's data manifests, through the
-/// cache: it holds every part it found or built until the plan is done,
-/// whatever the cache keeps of them.
+/// What one delete manifest answered of each partition it was asked for:
+/// `None` for a partition the manifest holds no delete file of.
+type ManifestDeletes = HashMap<Arc<Partition>, Option<Arc<CachedPartitionDeletes>>>;
+
+/// What one plan reads of a table version's manifests, through the cache:
+/// it holds every part it found or built until the plan is done, whatever
+/// the cache keeps of them.
 pub(crate) struct ManifestReader<'t> {
     table: &'t Table,
     cache: Arc<TableMetadataCache>,
@@ -201,6 +217,9 @@ pub(crate) struct ManifestReader<'t> {
     /// What each manifest answered of each partition it was asked for, by
     /// manifest path.
     slices: HashMap<Arc<str>, ManifestSlices>,
+    /// What each delete manifest answered of each partition it was asked
+    /// for, by manifest path.
+    deletes: HashMap<Arc<str>, ManifestDeletes>,
     /// The partitions each manifest the plan asked holds, by manifest
     /// path.
     partitions: HashMap<Arc<str>, Arc<ManifestPartitions>>,
@@ -219,6 +238,7 @@ impl<'t> ManifestReader<'t> {
             cache: Arc::clone(&table.cache_slot.cache),
             field_ids: Arc::from(field_ids),
             slices: HashMap::new(),
+            deletes: HashMap::new(),
             partitions: HashMap::new(),
             read_parts: Vec::new(),
         }
@@ -392,8 +412,10 @@ impl<'t> ManifestReader<'t> {
     /// accepts, asked once for each partition of a manifest, the files and
     /// the bounds of the columns the plan reads are kept, and stored as
     /// used now. Every other part of a manifest is stored as the
-    /// first the cache lets go of, while the cache has room for it.
-    fn parse_manifests(
+    /// first the cache lets go of, while the cache has room for it. A
+    /// delete manifest one of whose entries is refused fails the plan, and
+    /// no part of it is stored.
+    fn read_and_cache_manifests(
         &mut self,
         manifests: &[&ListedManifest],
         wants: &mut PartitionCheck<'_>,
@@ -414,17 +436,27 @@ impl<'t> ManifestReader<'t> {
             for (manifest, object) in manifests.iter().zip(loaded) {
                 let parsed = table.parse_manifest(object.file.path.as_str(), &object.bytes)?;
                 drop(object);
-                let grouped = GroupedManifest::group(&table.name.to_string(), parsed)?;
-                self.keep_parts(manifest, &grouped, wants)?;
+                let table_name = table.name.to_string();
+                match manifest.file().content {
+                    ManifestContentType::Data => {
+                        refuse_entries_not_parquet_data(&table_name, &parsed)?;
+                        let grouped = GroupedManifest::group(&table_name, parsed)?;
+                        self.cache_data_manifest_parts(manifest, &grouped, wants)?;
+                    }
+                    ManifestContentType::Deletes => {
+                        let grouped = GroupedManifest::group(&table_name, parsed)?;
+                        self.cache_delete_manifest_parts(manifest, &grouped, wants)?;
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    /// Keep what the plan reads of `grouped`, the parsed manifest `listed`
-    /// names, and store every part of it in the cache: see
-    /// [`parse_manifests`](Self::parse_manifests).
-    fn keep_parts(
+    /// Store in the cache every part of `grouped`, the parsed data manifest
+    /// `listed` names, and keep what the plan reads of it: see
+    /// [`read_and_cache_manifests`](Self::read_and_cache_manifests).
+    fn cache_data_manifest_parts(
         &mut self,
         listed: &ListedManifest,
         grouped: &GroupedManifest,
@@ -561,6 +593,72 @@ impl<'t> ManifestReader<'t> {
         Ok(())
     }
 
+    /// Store in the cache every part of `grouped`, the parsed delete
+    /// manifest `listed` names, and keep what the plan reads of it: the
+    /// partitions it holds and the delete files of those `wants` accepts
+    /// are stored as used now, and the delete files of the others as the
+    /// first the cache lets go of, while it has room for them. The delete
+    /// files of every partition are built before any part is stored.
+    fn cache_delete_manifest_parts(
+        &mut self,
+        listed: &ListedManifest,
+        grouped: &GroupedManifest,
+        wants: &mut PartitionCheck<'_>,
+    ) -> Result<()> {
+        let table = self.table;
+        let (table_id, format_version) = (table.cache_slot.table_id, table.format_version());
+        let manifest_path = listed.path();
+        let deletes = grouped.partitions().map(|entries| {
+            build_partition_deletes(entries, listed.file(), format_version, &table.location)
+        });
+        let deletes = deletes.collect::<Result<Vec<CachedPartitionDeletes>>>()?;
+        let partitions = Arc::new(grouped.list_partitions());
+        self.cache.store_manifest_partitions(
+            table_id,
+            format_version,
+            manifest_path,
+            Arc::clone(&partitions),
+        );
+        self.read_parts
+            .push(CachedPartKey::of_partitions(manifest_path));
+        self.partitions
+            .insert(Arc::clone(manifest_path), partitions);
+
+        let mut unwanted = Vec::new();
+        for (entries, deletes) in grouped.partitions().zip(deletes) {
+            let partition = entries.partition();
+            let deletes = Arc::new(deletes);
+            if !wants(partition)? {
+                unwanted.push((partition, deletes));
+                continue;
+            }
+            self.cache.store_manifest_delete_files(
+                table_id,
+                format_version,
+                manifest_path,
+                partition,
+                Arc::clone(&deletes),
+            );
+            self.read_parts
+                .push(CachedPartKey::of_files(manifest_path, partition));
+            self.keep_deletes(listed, partition, Some(deletes));
+        }
+        for (partition, deletes) in unwanted {
+            let is_held = self.cache.free_bytes() > 0
+                && self.cache.store_unasked_manifest_delete_files(
+                    table_id,
+                    format_version,
+                    manifest_path,
+                    partition,
+                    deletes,
+                );
+            if !is_held {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// The partitions each of `manifests` holds a live file of, in the
     /// order given. A manifest whose partitions neither its manifest-list
     /// entry tells nor the cache holds
@@ -574,7 +672,7 @@ impl<'t> ManifestReader<'t> {
         wants: &mut PartitionCheck<'_>,
     ) -> Result<Vec<Arc<ManifestPartitions>>> {
         let missing = self.find_partitions(manifests);
-        self.parse_manifests(&missing, wants)?;
+        self.read_and_cache_manifests(&missing, wants)?;
         Ok(manifests
             .iter()
             .map(|manifest| Arc::clone(&self.partitions[manifest.path()]))
@@ -686,7 +784,7 @@ impl<'t> ManifestReader<'t> {
             .map(|(manifest, _)| *manifest)
             .filter(|manifest| unparsed_paths.insert(manifest.path()))
             .collect();
-        self.parse_manifests(&unparsed, wants)?;
+        self.read_and_cache_manifests(&unparsed, wants)?;
         // A manifest just parsed holds no file of a partition it kept
         // nothing for.
         for (manifest, partition) in unresolved {
@@ -724,6 +822,92 @@ impl<'t> ManifestReader<'t> {
                     .filter_map(|manifest| {
                         let slices = self.slices.get(manifest.path())?;
                         slices.get(&held.partition)?.clone()
+                    })
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// Whether the plan already knows what delete files `manifest` holds
+    /// of the `partition`.
+    fn knows_deletes(&self, manifest: &ListedManifest, partition: &Partition) -> bool {
+        self.deletes
+            .get(manifest.path())
+            .is_some_and(|deletes| deletes.contains_key(partition))
+    }
+
+    /// Keep for the plan `deletes`, the delete files `manifest` holds of
+    /// the `partition`: `None` when it holds none.
+    fn keep_deletes(
+        &mut self,
+        manifest: &ListedManifest,
+        partition: &Arc<Partition>,
+        deletes: Option<Arc<CachedPartitionDeletes>>,
+    ) {
+        self.deletes
+            .entry(Arc::clone(manifest.path()))
+            .or_default()
+            .insert(Arc::clone(partition), deletes);
+    }
+
+    /// The delete files of each of `matched`, a partition with the delete
+    /// manifests that hold a live file of it, in the order given: what
+    /// each of those manifests lists of them, in the order the match lists
+    /// the manifests. The cache is asked for the delete files of those
+    /// pairs and of no other. A manifest is read and parsed when the cache
+    /// does not hold what the plan reads of it, once for all the
+    /// partitions.
+    pub(crate) fn load_deletes(
+        &mut self,
+        matched: &[PartitionManifests<'_>],
+    ) -> Result<Vec<Vec<Arc<CachedPartitionDeletes>>>> {
+        let table = self.table;
+        let unknown: Vec<AskedSlice<'_>> = matched
+            .iter()
+            .flat_map(|held| {
+                let manifests = held.manifests.iter();
+                manifests.map(move |manifest| (*manifest, &held.partition))
+            })
+            .filter(|(manifest, partition)| !self.knows_deletes(manifest, partition))
+            .collect();
+        let asked = unknown.iter();
+        let found = self.cache.find_manifest_delete_files(
+            table.cache_slot.table_id,
+            table.format_version(),
+            asked.map(|(manifest, partition)| (manifest.path(), *partition)),
+        );
+        let mut unparsed_paths: HashSet<&str> = HashSet::new();
+        let mut unparsed: Vec<&ListedManifest> = Vec::new();
+        for ((manifest, partition), found) in unknown.iter().zip(found) {
+            match found {
+                Some(deletes) => {
+                    let key = CachedPartKey::of_files(manifest.path(), partition);
+                    self.read_parts.push(key);
+                    self.keep_deletes(manifest, partition, Some(deletes));
+                }
+                None if unparsed_paths.insert(manifest.path()) => unparsed.push(manifest),
+                None => {}
+            }
+        }
+        let wanted: HashSet<&Partition> = matched.iter().map(|held| &*held.partition).collect();
+        self.read_and_cache_manifests(&unparsed, &mut |partition| {
+            Ok(wanted.contains(&**partition))
+        })?;
+        // A manifest just parsed holds no delete file of a partition it
+        // kept nothing for.
+        for (manifest, partition) in unknown {
+            if !self.knows_deletes(manifest, partition) {
+                self.keep_deletes(manifest, partition, None);
+            }
+        }
+        Ok(matched
+            .iter()
+            .map(|held| {
+                let manifests = held.manifests.iter();
+                manifests
+                    .filter_map(|manifest| {
+                        let deletes = self.deletes.get(manifest.path())?;
+                        deletes.get(&held.partition)?.clone()
                     })
                     .collect()
             })

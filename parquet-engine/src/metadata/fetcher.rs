@@ -30,7 +30,7 @@ const MAX_DISK_IN_FLIGHT: usize = 32;
 
 /// Parse the 4-byte footer length from a file's `tail` (whose final 8 bytes are
 /// `[footer_len][PAR1]`).
-pub(super) fn footer_len_from_tail(tail: &[u8]) -> Result<usize> {
+pub(crate) fn footer_len_from_tail(tail: &[u8]) -> Result<usize> {
     if tail.len() < 8 || tail[tail.len() - 4..] != PARQUET_MAGIC {
         return Err(Error::InvalidFooter("missing PAR1 magic".to_string()));
     }

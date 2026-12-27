@@ -1,4 +1,4 @@
-//! The table metadata cache: the parts of tables' data manifests and the
+//! The table metadata cache: the parts of tables' manifests and the
 //! footers of their data files, as this process holds them between uses.
 //! It is one cache for every table it is handed to, within one budget of
 //! memory.
@@ -22,14 +22,16 @@
 //!   A local file held here is held open, so the footer of a file the
 //!   table deletes is dropped with it
 //!   ([`TableMetadataCache::remove_footers`]).
-//! - A part of one of a table's data manifests
-//!   (`files::manifest_parts`): the partitions the
-//!   manifest holds, the files of one partition in it, or what it records
-//!   of one column in those files. A manifest never changes, so neither
-//!   does a part of it. A parse of a manifest yields parts nobody asked for
-//!   beside those that were: the first are stored as used now, the others
-//!   as the first the cache lets go of, and only while it has room for them
+//! - A part of one of a table's manifests: the partitions the manifest
+//!   holds, the files of one partition in it, data files
+//!   (`files::manifest_parts`) or delete files (`files::deletes`), or what
+//!   a data manifest records of one column in those files. A manifest
+//!   never changes, so neither does a part of it. A parse of a manifest
+//!   yields parts nobody asked for beside those that were: the first are
+//!   stored as used now, the others as the first the cache lets go of, and
+//!   only while it has room for them
 //!   (`TableMetadataCache::store_unasked_manifest_files`,
+//!   `TableMetadataCache::store_unasked_manifest_delete_files`,
 //!   `TableMetadataCache::store_unasked_column_bounds`), so what a parse
 //!   happens to yield never costs the cache a part that is in use.
 //!
@@ -81,6 +83,7 @@ use iceberg::spec::FormatVersion;
 use parquet_engine::RowGroupMetadata;
 use uuid::Uuid;
 
+use crate::files::deletes::CachedPartitionDeletes;
 use crate::files::manifest_parts::{CachedColumnBounds, CachedPartitionFiles, ManifestPartitions};
 use crate::files::partition::Partition;
 
@@ -201,7 +204,7 @@ impl TableMetadataCache {
     ///
     /// # Panics
     ///
-    /// When a row group of any of `footers` carries deleted rows; none of
+    /// When a row group of any of `footers` carries deletes; none of
     /// them is stored then.
     pub fn store_footers(
         &self,
@@ -217,8 +220,8 @@ impl TableMetadataCache {
                 assert!(
                     row_groups
                         .iter()
-                        .all(|row_group| row_group.deleted_rows.is_none()),
-                    "a footer is held without any version's deleted rows"
+                        .all(|row_group| row_group.deletes.is_none()),
+                    "a footer is held without any version's deletes"
                 );
                 let heap_bytes = measure_footer_entry(&path, &row_groups);
                 (path, row_groups, heap_bytes)
@@ -267,7 +270,7 @@ impl TableMetadataCache {
             .collect()
     }
 
-    /// The files of each of `asked`, a partition in the
+    /// The files of each of `asked`, a partition in the data
     /// manifest at a path, as the table `table_id` holds them of manifests
     /// read under `format_version`, in the order given, shared with the
     /// cache, each found counted as used now.
@@ -277,16 +280,32 @@ impl TableMetadataCache {
         format_version: FormatVersion,
         asked: impl Iterator<Item = (&'a Arc<str>, &'a Arc<Partition>)>,
     ) -> Vec<Option<Arc<CachedPartitionFiles>>> {
-        let asked = asked.map(|(manifest, partition)| {
-            let part = PartitionPart::Files;
-            let partition = Arc::clone(partition);
-            (manifest, ManifestPart::ForPartition { partition, part })
-        });
-        let found = self.find_parts(table_id, format_version, asked).into_iter();
+        let found = self.find_parts(table_id, format_version, locate_files(asked));
         found
+            .into_iter()
             .map(|value| match value? {
                 ManifestPartValue::Files(files) => Some(files),
-                _ => unreachable!("the files of a partition are held as files"),
+                _ => unreachable!("the files of a partition of a data manifest are data files"),
+            })
+            .collect()
+    }
+
+    /// The delete files of each of `asked`, a partition in the delete
+    /// manifest at a path, as the table `table_id` holds them of manifests
+    /// read under `format_version`, in the order given, shared with the
+    /// cache, each found counted as used now.
+    pub(crate) fn find_manifest_delete_files<'a>(
+        &self,
+        table_id: Uuid,
+        format_version: FormatVersion,
+        asked: impl Iterator<Item = (&'a Arc<str>, &'a Arc<Partition>)>,
+    ) -> Vec<Option<Arc<CachedPartitionDeletes>>> {
+        let found = self.find_parts(table_id, format_version, locate_files(asked));
+        found
+            .into_iter()
+            .map(|value| match value? {
+                ManifestPartValue::DeleteFiles(deletes) => Some(deletes),
+                _ => unreachable!("the files of a partition of a delete manifest are delete files"),
             })
             .collect()
     }
@@ -319,7 +338,7 @@ impl TableMetadataCache {
     /// the manifest at the path it comes with, read under
     /// `format_version`, in the order given, each found counted as used
     /// now.
-    fn find_parts<'m>(
+    pub(crate) fn find_parts<'m>(
         &self,
         table_id: Uuid,
         format_version: FormatVersion,
@@ -366,6 +385,27 @@ impl TableMetadataCache {
         );
     }
 
+    /// Hold in the table `table_id` the delete files of the partition
+    /// `partition` in the delete manifest at `manifest`, read under
+    /// `format_version`, as
+    /// [`store_manifest_partitions`](Self::store_manifest_partitions)
+    /// holds a manifest's partitions.
+    pub(crate) fn store_manifest_delete_files(
+        &self,
+        table_id: Uuid,
+        format_version: FormatVersion,
+        manifest: &Arc<str>,
+        partition: &Arc<Partition>,
+        deletes: Arc<CachedPartitionDeletes>,
+    ) {
+        let key = CachedPartKey::of_files(manifest, partition);
+        self.store_parts(
+            table_id,
+            format_version,
+            vec![(key, ManifestPartValue::DeleteFiles(deletes))],
+        );
+    }
+
     /// Hold in the table `table_id` each of `bounds`, what the manifest at
     /// `manifest`, read under `format_version`, records of the field whose
     /// id it comes with in the files of the partition `partition`, each as
@@ -405,6 +445,27 @@ impl TableMetadataCache {
             table_id,
             format_version,
             vec![(key, ManifestPartValue::Files(files))],
+        )
+    }
+
+    /// Hold in the table `table_id` the delete files of the partition
+    /// `partition` in the delete manifest at `manifest`, read under
+    /// `format_version`, which nobody asked for, as
+    /// [`store_unasked_manifest_files`](Self::store_unasked_manifest_files)
+    /// holds a partition's files. Whether they are held afterwards.
+    pub(crate) fn store_unasked_manifest_delete_files(
+        &self,
+        table_id: Uuid,
+        format_version: FormatVersion,
+        manifest: &Arc<str>,
+        partition: &Arc<Partition>,
+        deletes: Arc<CachedPartitionDeletes>,
+    ) -> bool {
+        let key = CachedPartKey::of_files(manifest, partition);
+        self.store_unasked_parts(
+            table_id,
+            format_version,
+            vec![(key, ManifestPartValue::DeleteFiles(deletes))],
         )
     }
 
@@ -538,6 +599,18 @@ impl TableMetadataCache {
         drop(entries);
         drop(left);
     }
+}
+
+/// Each of `asked`, a partition in the manifest at a path, as the part
+/// that is the partition's files in the manifest.
+fn locate_files<'a>(
+    asked: impl Iterator<Item = (&'a Arc<str>, &'a Arc<Partition>)>,
+) -> impl Iterator<Item = (&'a Arc<str>, ManifestPart)> {
+    asked.map(|(manifest, partition)| {
+        let part = PartitionPart::Files;
+        let partition = Arc::clone(partition);
+        (manifest, ManifestPart::ForPartition { partition, part })
+    })
 }
 
 /// Each of `bounds` with its key: what the manifest at `manifest`

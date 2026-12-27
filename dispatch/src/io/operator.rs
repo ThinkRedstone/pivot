@@ -98,16 +98,23 @@ impl ReadResponse {
 
     /// Consume a one-location response and concatenate its cache fragments.
     pub fn into_bytes(self) -> Vec<u8> {
-        assert_eq!(
-            self.locations.len(),
-            1,
-            "into_bytes requires exactly one requested location"
-        );
         let mut bytes = Vec::new();
-        for run in self.locations.into_iter().next().unwrap().bytes {
+        for run in self.into_segments() {
             bytes.extend_from_slice(&run);
         }
         bytes
+    }
+
+    /// The bytes of the one range requested, as the cache holds them: in
+    /// file order, a piece per cache extent the range crosses. Holding a
+    /// piece holds its slot of the cache.
+    pub fn into_segments(self) -> Vec<Bytes> {
+        assert_eq!(
+            self.locations.len(),
+            1,
+            "into_segments requires exactly one requested location"
+        );
+        self.locations.into_iter().next().unwrap().bytes
     }
 }
 
@@ -357,10 +364,33 @@ impl<'a> OperatorIO<'a> {
         self.requester.borrow().charge_read_ahead(medium, bytes)
     }
 
+    /// Count `bytes` against this worker's read-ahead budget for `medium`
+    /// until the returned charge is dropped, and no read against the reads
+    /// its turn may ask for. For an item with several reads, each counted as
+    /// it is asked for (see
+    /// [`try_count_read_this_turn`](Self::try_count_read_this_turn)).
+    pub fn charge_read_ahead_bytes(
+        &self,
+        medium: crate::io::ReadMedium,
+        bytes: usize,
+    ) -> crate::io::ReadAheadCharge {
+        self.requester
+            .borrow()
+            .charge_read_ahead_bytes(medium, bytes)
+    }
+
     /// Whether this worker has asked for less than its read-ahead budget for
     /// `medium`.
     pub fn has_read_ahead_room(&self, medium: crate::io::ReadMedium) -> bool {
         self.requester.borrow().has_read_ahead_room(medium)
+    }
+
+    /// Count one more read against the reads this worker's turn may ask
+    /// for, whatever room its read-ahead budgets have. `false`, with nothing
+    /// counted, when the turn has no read left. For a read whose bytes an
+    /// earlier charge already counts.
+    pub fn try_count_read_this_turn(&self) -> bool {
+        self.requester.borrow().try_count_read_this_turn()
     }
 
     /// Write `data` to a local file or remote object. Returns the id the

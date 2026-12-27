@@ -20,8 +20,10 @@
 //!   bounds every time, and nothing of a decoded manifest is kept outside
 //!   that cache ([`table`]);
 //! - reading a version: the delete manifests a scan over some filters can
-//!   skip (`ManifestList`), the deletion vectors of the files it
-//!   reads, and their footers, parsed once and held in that same cache
+//!   skip (`ManifestList`), the deletion vectors and position-delete
+//!   files that apply to each file it reads, matched from the delete
+//!   manifests and left for the scan to read when it reaches the file, and
+//!   the files' footers, parsed once and held in that same cache
 //!   ([`table`]);
 //! - building the next version on top of one ([`commit`]), and the one a
 //!   DELETE leaves, without the files whose every row the statement's

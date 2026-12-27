@@ -8,6 +8,9 @@ mod support;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt32Type;
+use dispatch::Projection;
 use iceberg::spec::{
     DataContentType, DataFileBuilder, DataFileFormat, FormatVersion, ManifestWriterBuilder,
     NestedField, PrimitiveType, Schema, SortOrder, TableMetadataBuilder, Type,
@@ -18,6 +21,7 @@ use iceberg_tables::metadata::layout::METADATA_PATH_PROPERTY;
 use iceberg_tables::test_support::MemoryMetadataStore;
 use iceberg_tables::{Error, MetadataFile, Table, TableLocation};
 use object_storage::{DataFile, DataFileLocation, LocalStore, ObjectPath, ObjectStore};
+use parquet_engine::{ScanSelection, table_input};
 use planner::catalog::SchemaQualifiedTableName;
 use support::{
     Fixture, append, choose_next_snapshot_id, columns, commit_manifests, commit_replace, entry,
@@ -297,6 +301,32 @@ async fn delete_row_four(fixture: &Fixture, table: &Table, references: &[&str]) 
     commit_manifests(fixture, table, data.chain([deletes]).collect()).await
 }
 
+/// The positions in its row group of each row a scan of `selection` emits,
+/// sorted. The scan reads the deleted positions its files still have to
+/// have read.
+fn scan_live_positions(selection: &ScanSelection) -> Vec<u32> {
+    let batches = table_input(
+        &test_pool(),
+        &selection.row_groups,
+        Projection::columns([]),
+        true,
+    )
+    .collect()
+    .unwrap();
+    let mut positions: Vec<u32> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(1)
+                .as_primitive::<UInt32Type>()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    positions.sort_unstable();
+    positions
+}
+
 #[tokio::test]
 async fn a_scan_applies_a_vector_to_a_cached_file_recorded_under_an_alias() {
     let (fixture, table, first_uri) = create_two_file_table("s3://lake", "s3a://lake").await;
@@ -305,11 +335,10 @@ async fn a_scan_applies_a_vector_to_a_cached_file_recorded_under_an_alias() {
     fixture.delete_data_manifests(&deleted);
 
     let scan = deleted.select_scan(&v_equals(1)).unwrap();
-    let groups = scan.row_groups.row_groups();
+    let live_positions = scan_live_positions(&scan);
 
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].live_rows(), 9);
-    assert!(groups[0].is_deleted(4));
+    assert_eq!(scan.row_groups.row_groups().len(), 1);
+    assert_eq!(live_positions, [0, 1, 2, 3, 5, 6, 7, 8, 9]);
     assert_eq!(deleted.count_live_rows(), Some(19));
 }
 
@@ -327,7 +356,7 @@ async fn a_vector_can_spell_the_root_differently_from_both_the_file_and_the_tabl
         let scan = deleted.select_scan(&[]).unwrap();
         let untouched = deleted.select_scan(&v_equals(2)).unwrap();
 
-        assert_eq!(scan.row_groups.total_rows(), 19);
+        assert_eq!(scan_live_positions(&scan).len(), 19);
         assert_eq!(deleted.count_live_rows(), Some(19));
         assert_eq!(untouched.row_groups.total_rows(), 10);
     }

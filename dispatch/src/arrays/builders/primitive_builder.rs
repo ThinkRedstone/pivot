@@ -6,7 +6,7 @@ use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 
 use super::ArrayBuilder;
 use super::bitmap_builder::expand_present;
-use crate::arrays::SlabColumn;
+use crate::arrays::{SlabColumn, retain_live_values};
 use crate::memory::SlabAllocator;
 
 /// [`ArrayBuilder`] for fixed-width primitive Arrow types, backed by a single-slab
@@ -49,6 +49,14 @@ impl<T: ArrowPrimitiveType> ArrayBuilder for PrimitiveBuilder<T> {
         let slots =
             unsafe { std::slice::from_raw_parts_mut(self.col.values.ptr_at_index(start), rows) };
         expand_present(slots, present, presence, first_bit, T::Native::default());
+    }
+
+    fn retain_live(&mut self, live: &BooleanBuffer) {
+        // SAFETY: the column's first `len` slots are written.
+        let values = unsafe {
+            std::slice::from_raw_parts_mut(self.col.values.ptr_at_index(0), self.col.len)
+        };
+        self.col.len = retain_live_values(values, live);
     }
 
     fn into_array(self, null_buffer: Option<Buffer>) -> ArrayRef {

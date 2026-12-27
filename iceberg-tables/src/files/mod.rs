@@ -4,6 +4,7 @@
 
 pub mod data_files;
 pub(crate) mod deletes;
+mod deletion_vector;
 pub(crate) mod manifest_list;
 pub(crate) mod manifest_parts;
 pub(crate) mod partition;

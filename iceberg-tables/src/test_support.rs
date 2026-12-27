@@ -26,8 +26,8 @@ mod memory_metadata_store;
 
 pub use crate::files::manifest_list::ManifestList;
 pub use cached_parts::{
-    build_text_partition, find_part, find_partitions_parts, store_empty_part,
-    store_unasked_empty_part,
+    build_text_partition, find_part, find_partitions_parts, store_empty_delete_files,
+    store_empty_part, store_unasked_empty_delete_files, store_unasked_empty_part,
 };
 pub use faulty_store::{Faults, FaultyStore, Requests};
 pub use memory_metadata_store::MemoryMetadataStore;
