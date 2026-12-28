@@ -2,7 +2,7 @@
 
 use super::{Expression, Function};
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
-use crate::types::Type;
+use crate::types::{Type, physical_arrow_type};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{ArrayRef, RecordBatch, TimestampMicrosecondArray};
@@ -15,13 +15,15 @@ const MICROS_PER_SEC: i64 = 1_000_000;
 
 /// SQL `date_trunc(unit, source)` — truncate a timestamp down to `unit`
 /// (e.g. `date_trunc('minute', ts)`). DuckDB passes the unit as a string
-/// constant in the first argument and the timestamp expression second.
+/// constant in the first argument and the timestamp expression second. A
+/// `DATE` source counts as the timestamp of its midnight.
 #[derive(Debug, Clone)]
 pub struct DateTrunc {
     pub unit: String,
     pub source: Box<Expression>,
-    /// The bound result type ([`Type::Timestamp`] or [`Type::TimestampTz`],
-    /// tracking the source), so truncation never changes zone-ness.
+    /// The bound result type: [`Type::TimestampTz`] for a source of that
+    /// type, so truncation never changes zone-ness, and [`Type::Timestamp`]
+    /// for a timestamp without a zone or a date.
     pub result: Type,
 }
 
@@ -53,18 +55,23 @@ impl DateTrunc {
             };
         // The output timestamp keeps the source's zone-ness; flooring epoch
         // microseconds is zone-independent under the UTC session.
-        let zone = match crate::types::physical_arrow_type(&self.result) {
-            DataType::Timestamp(_, zone) => zone,
+        let result_arrow = physical_arrow_type(&self.result);
+        let zone = match &result_arrow {
+            DataType::Timestamp(_, zone) => zone.clone(),
             other => unreachable!("date_trunc result is a timestamp, not {other}"),
         };
         let source_builder = self.source.compile()?;
         Ok(Box::new(move || {
             let mut source_expr = source_builder();
+            let result_arrow = result_arrow.clone();
             let zone = zone.clone();
             Box::new(move |batch: &RecordBatch| {
                 let src = source_expr(batch);
                 let (arr, _) = src.as_datum().get();
-                let i64arr = arrow::compute::cast(arr, &DataType::Int64).unwrap();
+                // A date is stored as days, so it becomes a timestamp before
+                // its microseconds are read.
+                let timestamps = arrow::compute::cast(arr, &result_arrow).unwrap();
+                let i64arr = arrow::compute::cast(&timestamps, &DataType::Int64).unwrap();
                 let vals = i64arr.as_primitive::<Int64Type>();
                 // Floor to `step` and emit a real timestamp (epoch
                 // microseconds), the type date_trunc returns, rather than a
@@ -85,7 +92,7 @@ mod tests {
     use crate::types::Type;
     use arrow_array::cast::AsArray;
     use arrow_array::types::TimestampMicrosecondType;
-    use arrow_array::{ArrayRef, Int64Array};
+    use arrow_array::{ArrayRef, Int32Array, Int64Array};
     use arrow_schema::{DataType, TimeUnit};
     use rstest::rstest;
     use std::sync::Arc;
@@ -158,5 +165,42 @@ mod tests {
             .to_vec();
         micros.sort();
         assert_eq!(micros, vec![0, 3_600_000_000]);
+    }
+
+    #[rstest]
+    #[case::day("day")]
+    #[case::hour("hour")]
+    fn truncating_a_date_yields_its_midnight(
+        mut testing_planner: TestingPlanner,
+        #[case] unit: &str,
+    ) {
+        // 2026-09-09, a NULL and 1960-05-05, in days since 1970-01-01.
+        testing_planner.add_table(
+            "events",
+            &[(
+                "day",
+                Type::Date,
+                Arc::new(Int32Array::from(vec![Some(20_705), None, Some(-3_528)])) as ArrayRef,
+            )],
+        );
+
+        let batches = run_batches(
+            &mut testing_planner,
+            &format!("SELECT date_trunc('{unit}', day) FROM events"),
+        );
+
+        let timestamps: Vec<Option<i64>> = batches[0]
+            .column(0)
+            .as_primitive::<TimestampMicrosecondType>()
+            .iter()
+            .collect();
+        assert_eq!(
+            timestamps,
+            [
+                Some(1_788_912_000_000_000),
+                None,
+                Some(-304_819_200_000_000)
+            ]
+        );
     }
 }
