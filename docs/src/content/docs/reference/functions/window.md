@@ -128,11 +128,6 @@ FROM scores
 QUALIFY row_number() OVER (PARTITION BY team ORDER BY score DESC) <= 3;
 ```
 
-A `<=`, `<` or `= 1` comparison between `row_number`, `rank` or `dense_rank` and a constant
-is applied while the rows are being read, so only the rows that can pass it
-are kept in memory. The same holds when the comparison is written as a `WHERE`
-on a subquery that selects the function.
-
 ## Compatibility
 
 `lag` and `lead` do not take a default value or `IGNORE NULLS`. `sum` is the

@@ -55,6 +55,11 @@
 //! input. For a limit on `row_number()`, the consume phase goes further
 //! and rejects most such rows as they arrive, before they are sorted.
 //!
+//! The functions are evaluated over the rows that are left. A limit is
+//! therefore only valid on a window whose functions all read rows the limit
+//! keeps: `lead` reads a later row, which may be gone.
+//! [`WindowFactory`] refuses a spec that pairs a limit with such a function.
+//!
 //! # Without PARTITION BY
 //!
 //! There is one bucket and no hashing. The single bucket's merge is still
@@ -98,6 +103,10 @@ pub struct WindowSpec {
 ///
 /// Every supported function starts at 1 in each partition and never
 /// decreases, so the kept rows are the first rows of each partition.
+///
+/// The other rows are dropped before any function is evaluated, so every
+/// function of the window has to pass
+/// [`WindowFunction::reads_only_rows_kept_by_limit_on`] for the limited one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowRowLimit {
     /// Which of [`WindowSpec::functions`] the limit applies to.

@@ -291,7 +291,8 @@ impl PlanNode {
     ///
     /// A condition moves when [`Window::read_row_limit`] reads it as a limit
     /// on a column, and that column is a function of a window reached from
-    /// the filter through projections only. A window holds one limit, so a
+    /// the filter through projections only, and no other function of that
+    /// window reads rows the limit drops. A window holds one limit, so a
     /// second such condition on a different function of the same window
     /// stays in the filter. A filter left with no conditions is removed.
     pub(crate) fn move_row_limits_into_windows(&mut self) {
@@ -333,8 +334,15 @@ impl PlanNode {
     /// Find the window function that produces output column `column_idx` of
     /// this node, looking through projections that pass the column along
     /// unchanged. Returns the window and the function's position in it.
+    ///
     /// Only a function a row limit can apply to is returned (see
-    /// [`counts_up_from_one`](crate::operator::WindowFunction::counts_up_from_one)).
+    /// [`counts_up_from_one`](crate::operator::WindowFunction::counts_up_from_one)),
+    /// and only when no other function of its window reads rows that limit
+    /// drops (see
+    /// [`reads_only_rows_kept_by_limit_on`](crate::operator::WindowFunction::reads_only_rows_kept_by_limit_on)).
+    /// A window computes its functions over the rows its limit keeps, so
+    /// `lead` next to a limit on `row_number` would not find the row after
+    /// the last one kept.
     ///
     /// The search does not continue below a window: a limit on a lower
     /// window's function would remove rows the upper window still has to
@@ -347,10 +355,12 @@ impl PlanNode {
                     .expect("the window's input was typed when the window was built")
                     .len();
                 let function_index = column_idx.checked_sub(input_width)?;
-                let function = window.functions.get(function_index)?;
-                function
-                    .counts_up_from_one()
-                    .then_some((window, function_index))
+                let limited_function = *window.functions.get(function_index)?;
+                let window_accepts_limit = limited_function.counts_up_from_one()
+                    && window.functions.iter().all(|function| {
+                        function.reads_only_rows_kept_by_limit_on(limited_function)
+                    });
+                window_accepts_limit.then_some((window, function_index))
             }
             Operator::Projection(projection) => {
                 let Expression::Ref(passed_column) = projection.projections.get(column_idx)? else {

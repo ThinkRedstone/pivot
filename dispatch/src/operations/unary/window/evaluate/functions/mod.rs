@@ -125,6 +125,40 @@ impl WindowFunction {
         )
     }
 
+    /// Whether the function has the same value for every row a limit on
+    /// `limited_function` keeps when the rows that limit drops are missing.
+    /// The operator drops them before it evaluates anything, so a limit can
+    /// only be applied inside a window whose functions all pass.
+    ///
+    /// A dropped row always sorts after every kept row, so a function that
+    /// reads the current row and the rows before it passes under any limit.
+    /// A limit on `rank` or `dense_rank` keeps or drops the rows of a tie
+    /// group together, while a limit on `row_number` can end in the middle
+    /// of one.
+    pub fn reads_only_rows_kept_by_limit_on(self, limited_function: WindowFunction) -> bool {
+        match self {
+            WindowFunction::RowNumber
+            | WindowFunction::Rank
+            | WindowFunction::DenseRank
+            | WindowFunction::Lag { .. }
+            | WindowFunction::RunningSum {
+                through_tie_group: false,
+                ..
+            } => true,
+            // Reads to the end of the current row's tie group.
+            WindowFunction::RunningSum {
+                through_tie_group: true,
+                ..
+            } => matches!(
+                limited_function,
+                WindowFunction::Rank | WindowFunction::DenseRank
+            ),
+            // `lead` reads a later row, and `percent_rank` counts the
+            // partition's rows.
+            WindowFunction::Lead { .. } | WindowFunction::PercentRank => false,
+        }
+    }
+
     /// Whether the function's value depends on which rows tie on the order
     /// keys.
     pub fn needs_tie_groups(self) -> bool {

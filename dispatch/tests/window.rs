@@ -180,6 +180,27 @@ fn a_rank_limit_keeps_every_row_tied_at_the_limit() {
 }
 
 #[test]
+#[should_panic(
+    expected = "a row limit on row_number() drops rows that lead() of the same window reads"
+)]
+fn a_row_limit_next_to_a_function_that_reads_later_rows_is_refused() {
+    let batches = vec![team_score_batch(&[(Some(1), 10), (Some(1), 20)])];
+    let mut spec = per_team_by_score(vec![
+        WindowFunction::RowNumber,
+        WindowFunction::Lead {
+            column: SCORE,
+            offset: 1,
+        },
+    ]);
+    spec.row_limit = Some(WindowRowLimit {
+        function_index: 0,
+        limit: 1,
+    });
+
+    run_window(spec, 2, batches);
+}
+
+#[test]
 fn null_partition_keys_form_one_partition() {
     let batches = vec![
         team_score_batch(&[(None, 2), (Some(1), 9)]),

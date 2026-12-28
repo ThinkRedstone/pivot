@@ -517,6 +517,104 @@ mod tests {
     }
 
     #[rstest]
+    #[case::lead(
+        "SELECT team, \
+                row_number() OVER (PARTITION BY team ORDER BY score) AS position, \
+                lead(score) OVER (PARTITION BY team ORDER BY score) AS value \
+         FROM scores QUALIFY position <= 1",
+        &[("a", "20"), ("b", "7")]
+    )]
+    #[case::percent_rank(
+        "SELECT team, \
+                row_number() OVER (ORDER BY score) AS position, \
+                percent_rank() OVER (ORDER BY score) AS value \
+         FROM scores QUALIFY position <= 3",
+        &[("a", "0.4"), ("b", "0.0"), ("b", "0.2")]
+    )]
+    #[case::sum_through_tied_rows(
+        "SELECT team, \
+                row_number() OVER (PARTITION BY team ORDER BY score) AS position, \
+                sum(score) OVER (PARTITION BY team ORDER BY score) AS value \
+         FROM scores QUALIFY position <= 2",
+        &[("a", "10"), ("a", "50"), ("b", "12"), ("b", "5")]
+    )]
+    #[case::sum_of_the_partition(
+        "SELECT team, \
+                row_number() OVER (PARTITION BY team) AS position, \
+                sum(score) OVER (PARTITION BY team) AS value \
+         FROM scores QUALIFY position <= 1",
+        &[("a", "80"), ("b", "12")]
+    )]
+    fn a_limit_on_row_number_does_not_change_the_other_functions_of_its_window(
+        mut testing_planner: TestingPlanner,
+        #[case] sql: &str,
+        #[case] expected_values: &[(&str, &str)],
+    ) {
+        add_scores_table(&testing_planner);
+
+        let rows = run(&mut testing_planner, sql);
+
+        let mut values: Vec<(&str, String)> = rows
+            .iter()
+            .map(|row| (row["team"].as_str().unwrap(), row["value"].to_string()))
+            .collect();
+        values.sort();
+        let expected_values: Vec<(&str, String)> = expected_values
+            .iter()
+            .map(|&(team, value)| (team, value.to_string()))
+            .collect();
+        assert_eq!(values, expected_values);
+    }
+
+    #[rstest]
+    #[case::lead("row_number()", "lead(score) OVER (ORDER BY score)")]
+    #[case::percent_rank("rank()", "percent_rank() OVER (ORDER BY score)")]
+    #[case::sum_through_tied_rows("row_number()", "sum(score) OVER (ORDER BY score)")]
+    fn a_limit_stays_in_the_filter_when_another_function_reads_rows_past_it(
+        mut testing_planner: TestingPlanner,
+        #[case] limited_function: &str,
+        #[case] other_function: &str,
+    ) {
+        add_scores_table(&testing_planner);
+        let sql = format!(
+            "SELECT {limited_function} OVER (ORDER BY score) AS position, \
+                    {other_function} AS value \
+             FROM scores QUALIFY position <= 2"
+        );
+
+        let plan = testing_planner.plan(&sql).unwrap().to_string();
+
+        assert!(plan.contains("Filter"), "{plan}");
+        assert!(!plan.contains("keep:"), "{plan}");
+    }
+
+    #[rstest]
+    #[case::lag("row_number()", "lag(score) OVER (ORDER BY score)")]
+    #[case::rank("row_number()", "rank() OVER (ORDER BY score)")]
+    #[case::sum_by_row(
+        "row_number()",
+        "sum(score) OVER (ORDER BY score ROWS UNBOUNDED PRECEDING)"
+    )]
+    #[case::sum_through_tied_rows_under_rank("rank()", "sum(score) OVER (ORDER BY score)")]
+    fn a_limit_moves_into_a_window_whose_other_functions_read_only_kept_rows(
+        mut testing_planner: TestingPlanner,
+        #[case] limited_function: &str,
+        #[case] other_function: &str,
+    ) {
+        add_scores_table(&testing_planner);
+        let sql = format!(
+            "SELECT {limited_function} OVER (ORDER BY score) AS position, \
+                    {other_function} AS value \
+             FROM scores QUALIFY position <= 2"
+        );
+
+        let plan = testing_planner.plan(&sql).unwrap().to_string();
+
+        assert!(plan.contains("keep: "), "{plan}");
+        assert!(!plan.contains("Filter"), "{plan}");
+    }
+
+    #[rstest]
     fn a_limit_on_a_lower_window_is_not_applied_before_the_upper_window(
         mut testing_planner: TestingPlanner,
     ) {

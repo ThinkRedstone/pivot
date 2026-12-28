@@ -43,6 +43,15 @@ impl WindowFactory {
                 row_limit.function_index,
                 spec.functions.len()
             );
+            let limited_function = spec.functions[row_limit.function_index];
+            for function in &spec.functions {
+                assert!(
+                    function.reads_only_rows_kept_by_limit_on(limited_function),
+                    "a row limit on {}() drops rows that {}() of the same window reads",
+                    limited_function.sql_name(),
+                    function.sql_name()
+                );
+            }
         }
         let layout = Arc::new(WindowLayout::new(
             spec,
