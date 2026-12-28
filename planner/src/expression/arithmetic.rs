@@ -3,16 +3,21 @@
 use super::Expression;
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
 use crate::types::{MAX_DECIMAL64_PRECISION, MICROS_PER_DAY, NANOS_PER_MICRO, Type};
-use arrow::compute::kernels::numeric::{add_wrapping, mul_wrapping, sub_wrapping};
+use arrow::compute::kernels::arity::{binary, unary};
+use arrow::compute::kernels::numeric::{add, add_wrapping, mul_wrapping, sub, sub_wrapping};
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Decimal64Type, Decimal128Type, DecimalType, DurationMicrosecondType};
-use arrow_array::{ArrayRef, Datum, IntervalMonthDayNanoArray, RecordBatch, Scalar};
+use arrow_array::types::{
+    Date32Type, Decimal64Type, Decimal128Type, DecimalType, DurationMicrosecondType,
+};
+use arrow_array::{
+    Array, ArrayRef, Datum, Int64Array, IntervalMonthDayNanoArray, RecordBatch, Scalar,
+};
 use arrow_buffer::IntervalMonthDayNano;
-use arrow_schema::{ArrowError, DataType};
+use arrow_schema::{ArrowError, DataType, TimeUnit};
 use std::fmt::{self, Display};
 use std::sync::Arc;
 
-/// Signature shared by arrow's wrapping arithmetic kernels.
+/// Signature shared by arrow's arithmetic kernels.
 type ArithKernel = fn(&dyn Datum, &dyn Datum) -> std::result::Result<ArrayRef, ArrowError>;
 
 /// The operator of a binary integer [`Arithmetic`] expression.
@@ -55,11 +60,16 @@ impl Display for Arithmetic {
 
 impl Arithmetic {
     pub fn compile(&self) -> Result<ExprFn, compile::Error> {
+        // Only a DATE moved by an INTEGER number of days is bound to a DATE.
+        let moves_date = self.return_type == Type::Date;
         // Wrapping kernels match DuckDB's behaviour for in-range values; we
-        // accept silent wraparound (rather than an error) on overflow.
+        // accept silent wraparound (rather than an error) on overflow, except
+        // for a date, which must not wrap around to a distant one.
         let kernel: ArithKernel = match self.op {
+            ArithmeticOp::Add if moves_date => add,
+            ArithmeticOp::Sub if moves_date => sub,
             ArithmeticOp::Add => add_wrapping,
-            ArithmeticOp::Sub => sub_wrapping,
+            ArithmeticOp::Sub => subtract,
             ArithmeticOp::Mul => mul_wrapping,
             ArithmeticOp::Rem => remainder,
         };
@@ -67,28 +77,31 @@ impl Arithmetic {
             Type::Decimal { precision, scale } => Some((*precision, *scale)),
             _ => None,
         };
-        // `timestamp - timestamp` is bound to an INTERVAL, but arrow's kernel
-        // answers a `Duration` of microseconds, so the difference is rebuilt
-        // into interval fields below.
-        let yields_interval = self.return_type == Type::Interval;
         let left_builder = self.left.compile()?;
         let right_builder = self.right.compile()?;
         Ok(Box::new(move || {
             let mut left_expr = left_builder();
             let mut right_expr = right_builder();
             Box::new(move |batch: &RecordBatch| {
-                let left = left_expr(batch);
-                let right = right_expr(batch);
+                let mut left = left_expr(batch);
+                let mut right = right_expr(batch);
+                if moves_date {
+                    left = convert_to_days(&left);
+                    right = convert_to_days(&right);
+                }
                 let out = kernel(left.as_datum(), right.as_datum())
                     .unwrap_or_else(|error| panic!("arithmetic kernel failed: {error}"));
                 let out = match bound_decimal {
                     Some((precision, scale)) => restamp_decimal(out, precision, scale),
                     None => out,
                 };
-                let out = if yields_interval {
-                    interval_from_duration(&out)
-                } else {
-                    out
+                let out = match out.data_type() {
+                    // Arrow answers the difference of two timestamps as a
+                    // `Duration`, which the plan has an INTERVAL for.
+                    DataType::Duration(TimeUnit::Microsecond) => interval_from_duration(&out),
+                    _ if moves_date => arrow::compute::cast(&out, &DataType::Date32)
+                        .expect("a date is stored as Int32 days"),
+                    _ => out,
                 };
                 // Two constants give a single value, and every row of the batch
                 // needs its own copy of it.
@@ -100,6 +113,37 @@ impl Arithmetic {
             }) as ExprEvalFn
         }))
     }
+}
+
+/// Two dates give the number of days between them, and any other operands what
+/// arrow's wrapping kernel answers. Arrow gives the time between two dates as a
+/// `Duration` of seconds, which would have to be divided back into days.
+fn subtract(left: &dyn Datum, right: &dyn Datum) -> Result<ArrayRef, ArrowError> {
+    let (left_values, left_is_constant) = left.get();
+    let (right_values, right_is_constant) = right.get();
+    let (Some(left_dates), Some(right_dates)) = (
+        left_values.as_primitive_opt::<Date32Type>(),
+        right_values.as_primitive_opt::<Date32Type>(),
+    ) else {
+        return sub_wrapping(left, right);
+    };
+    let days: Int64Array = match (left_is_constant, right_is_constant) {
+        (true, false) if left_dates.is_null(0) => Int64Array::new_null(right_dates.len()),
+        (false, true) if right_dates.is_null(0) => Int64Array::new_null(left_dates.len()),
+        (true, false) => {
+            let left_day = i64::from(left_dates.value(0));
+            unary(right_dates, |right_day| left_day - i64::from(right_day))
+        }
+        (false, true) => {
+            let right_day = i64::from(right_dates.value(0));
+            unary(left_dates, |left_day| i64::from(left_day) - right_day)
+        }
+        // A constant holds one value, so two of them pair up like two columns.
+        (false, false) | (true, true) => binary(left_dates, right_dates, |left_day, right_day| {
+            i64::from(left_day) - i64::from(right_day)
+        })?,
+    };
+    Ok(Arc::new(days))
 }
 
 /// Integer and decimal remainder yield NULL on a zero divisor. Mask zeros before invoking
@@ -144,6 +188,20 @@ fn interval_from_duration(duration: &ArrayRef) -> ArrayRef {
         nanoseconds: total % MICROS_PER_DAY * NANOS_PER_MICRO,
     });
     Arc::new(spans)
+}
+
+/// An operand of `date ± integer` as a number of days: a date as its days since
+/// 1970-01-01, an integer as it is. Arrow has no kernel for a date and an
+/// integer.
+fn convert_to_days(operand: &ExprResult) -> ExprResult {
+    let (values, is_scalar) = operand.as_datum().get();
+    let days = arrow::compute::cast(values, &DataType::Int32)
+        .expect("a date and an integer are both stored as Int32");
+    if is_scalar {
+        ExprResult::Scalar(Scalar::new(days))
+    } else {
+        ExprResult::Array(days)
+    }
 }
 
 /// Restamp a decimal kernel result to the plan's bound result type.
@@ -203,8 +261,8 @@ mod tests {
     use crate::test_support::*;
     use crate::types::Type;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::IntervalMonthDayNanoType;
-    use arrow_array::{ArrayRef, Int64Array};
+    use arrow_array::types::{Date32Type, Int64Type, IntervalMonthDayNanoType};
+    use arrow_array::{ArrayRef, Int32Array, Int64Array};
     use arrow_buffer::IntervalMonthDayNano;
     use arrow_schema::{DataType, IntervalUnit};
     use rstest::rstest;
@@ -312,6 +370,93 @@ mod tests {
 
         assert_eq!(rows[0]["over_two_days"], true);
         assert_eq!(rows[0]["under_a_month"], true);
+    }
+
+    /// `trips` holds one trip of 251 days and one with no start, its dates as
+    /// days since 1970-01-01.
+    fn add_trips_table(planner: &TestingPlanner) {
+        planner.add_table(
+            "trips",
+            &[
+                (
+                    "start_day",
+                    Type::Date,
+                    Arc::new(Int32Array::from(vec![Some(20_454), None])) as ArrayRef,
+                ),
+                (
+                    "end_day",
+                    Type::Date,
+                    Arc::new(Int32Array::from(vec![20_705, 20_736])) as ArrayRef,
+                ),
+                (
+                    "delay",
+                    Type::Int32,
+                    Arc::new(Int32Array::from(vec![Some(5), None])) as ArrayRef,
+                ),
+            ],
+        );
+    }
+
+    #[rstest]
+    #[case::two_columns("end_day - start_day", [Some(251), None])]
+    #[case::constant_right("end_day - DATE '2026-01-01'", [Some(251), Some(282)])]
+    #[case::constant_left("DATE '2026-01-01' - end_day", [Some(-251), Some(-282)])]
+    #[case::used_as_a_number("(end_day - start_day) * 2 + 1", [Some(503), None])]
+    fn subtracting_two_dates_yields_a_number_of_days(
+        mut testing_planner: TestingPlanner,
+        #[case] difference: &str,
+        #[case] expected_days: [Option<i64>; 2],
+    ) {
+        add_trips_table(&testing_planner);
+
+        let batches = run_batches(
+            &mut testing_planner,
+            &format!("SELECT {difference} FROM trips"),
+        );
+
+        let days: Vec<Option<i64>> = batches[0]
+            .column(0)
+            .as_primitive::<Int64Type>()
+            .iter()
+            .collect();
+        assert_eq!(days, expected_days);
+    }
+
+    #[rstest]
+    #[case::constant_days_added("end_day + 5", [Some(20_710), Some(20_741)])]
+    #[case::days_on_the_left("5 + end_day", [Some(20_710), Some(20_741)])]
+    #[case::constant_days_taken("end_day - 5", [Some(20_700), Some(20_731)])]
+    #[case::column_of_days("end_day + delay", [Some(20_710), None])]
+    fn moving_a_date_by_an_integer_yields_a_date(
+        mut testing_planner: TestingPlanner,
+        #[case] moved_day: &str,
+        #[case] expected_days_since_epoch: [Option<i32>; 2],
+    ) {
+        add_trips_table(&testing_planner);
+
+        let batches = run_batches(
+            &mut testing_planner,
+            &format!("SELECT {moved_day} FROM trips"),
+        );
+
+        let days_since_epoch: Vec<Option<i32>> = batches[0]
+            .column(0)
+            .as_primitive::<Date32Type>()
+            .iter()
+            .collect();
+        assert_eq!(days_since_epoch, expected_days_since_epoch);
+    }
+
+    #[rstest]
+    fn moving_a_date_past_the_last_one_fails_the_query(mut testing_planner: TestingPlanner) {
+        add_trips_table(&testing_planner);
+
+        let error = run_expecting_error(
+            &mut testing_planner,
+            "SELECT end_day + 2147483647 FROM trips",
+        );
+
+        assert!(error.contains("Overflow happened on"), "{error}");
     }
 
     #[rstest]

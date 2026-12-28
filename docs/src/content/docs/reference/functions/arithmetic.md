@@ -165,6 +165,16 @@ FROM (VALUES (TIMESTAMP '2026-09-09 12:00:00')) AS input(ts);
 Month and year offsets are not supported. A `DATE` accepts only whole-day
 offsets.
 
+Subtracting two `DATE` values returns the number of days between them as a
+`BIGINT`. Adding an `INTEGER` to a `DATE`, or subtracting one from it, moves the
+`DATE` by that many days.
+
+```sql
+SELECT day - DATE '2026-01-01' AS elapsed_days, day + 7 AS next_week
+FROM (VALUES (DATE '2026-09-09')) AS input(day);
+-- elapsed_days: 251, next_week: 2026-09-16
+```
+
 ## Related
 
 - [Numeric types](/docs/reference/data-types/#numeric-types)

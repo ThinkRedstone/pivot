@@ -129,6 +129,28 @@ async fn create_table_if_not_exists_is_a_noop_on_an_existing_table(#[future] con
 #[rstest]
 #[awt]
 #[tokio::test(flavor = "multi_thread")]
+async fn the_days_between_two_dates_reach_the_client_as_a_number(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE trips (start_day DATE, end_day DATE)")
+        .await
+        .unwrap();
+    conn.simple_query(
+        "INSERT INTO trips VALUES ('2026-01-01', '2026-09-09'), (NULL, '2026-10-10')",
+    )
+    .await
+    .unwrap();
+
+    let rows = select_rows(
+        &conn,
+        "SELECT end_day - start_day FROM trips ORDER BY end_day",
+    )
+    .await;
+
+    assert_eq!(rows, vec![vec![Some("251".into())], vec![None]]);
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
 async fn drop_table_removes_the_table(#[future] conn: Conn) {
     conn.simple_query("CREATE TABLE drop_me (id BIGINT)")
         .await
