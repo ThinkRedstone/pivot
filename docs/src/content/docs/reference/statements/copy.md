@@ -69,9 +69,9 @@ only `\.` ends the data; `\.` anywhere else in a line is an error. This is the f
 PostgreSQL, so a PostgreSQL text dump loads as is.
 
 Values are parsed as the target column's type, ignoring whitespace around
-any value that is not text: integers, floats, decimals,
+any value that is not text: booleans (`t` or `f`), integers, floats, decimals,
 dates (`2024-02-29`), timestamps (`2024-02-29 13:45:00`, with an optional
-fraction and zone offset), and JSON documents for `VARIANT` columns. A value
+fraction and, for `TIMESTAMPTZ`, a zone offset), and JSON documents for `VARIANT` columns. A value
 that does not parse fails the whole copy.
 
 ## Arrow format

@@ -45,13 +45,16 @@ authenticated to with `lake-catalog`.
 
 ## Datastores
 
-Each entry under `datastores` is keyed by the datastore's name, which is how
-SQL refers to it. `kind` selects the implementation:
+Each key in the `datastores` map names a datastore in SQL. Choose
+`kind: pivotlake` (also accepted as `pivot`) to let Pivot manage a local
+directory or bucket. Choose `kind: iceberg` to connect to an external
+Iceberg REST catalog.
 
-| Kind | Description |
-| --- | --- |
-| `pivotlake` | Pivot's own read-write tables, stored as Delta Lake tables of Parquet files in a local directory or a bucket. Also accepted as `pivot`. |
-| `iceberg` | The tables of an Iceberg REST catalog, read, appended to with `INSERT`, and deleted from with `DELETE`. |
+| Datastore | Creation and writes | Maintenance |
+| --- | --- | --- |
+| Managed Iceberg (`kind: pivotlake`, `table_format: iceberg`) | Default for new databases. Pivot creates Iceberg v3 tables. Supports schema and table DDL, `INSERT`, `COPY`, and [whole-file `DELETE`](/docs/reference/statements/delete/). | Pivot runs compaction and vacuum. |
+| Managed Delta Lake (`kind: pivotlake`, `table_format: delta`) | Supports schema and table DDL, `INSERT`, `COPY`, and plain partition columns. No `DELETE` or Iceberg partition transforms. | Pivot runs compaction and vacuum. |
+| [Iceberg REST catalog](#iceberg-datastores) (`kind: iceberg`) | Create and drop tables in existing top-level namespaces, append with `INSERT` or `COPY`, and delete whole files from eligible tables. | The catalog owns maintenance. `DROP TABLE` unregisters a table and leaves its files in storage. |
 
 ### Default datastore
 
@@ -82,20 +85,29 @@ datastores:
   events:
     kind: pivotlake
     location: s3://example-bucket/pivot/events/
+    table_format: iceberg
+    default: true
 ```
 
 | Key | Default | Description |
 | --- | --- | --- |
+| `table_format` | `iceberg` for new databases | Choose `iceberg` or `delta` (also `deltalake`). Applies to the whole managed database. |
 | `location` | Required | Where the datastore's tables are stored. See the table below. |
 | `default` | `false` | Whether this is the [default datastore](#default-datastore). |
 | `compact` | `true` | Run background compaction. See [Compaction](#compaction). |
 | `compact_bytes` | `1g` | The target size of a compacted file. |
 | `compact_merge_bytes` | 5 × `compact_bytes` | Maximum total input size for one small-file merge. |
 | `compact_min_files` | `2` | Minimum number of small files in a merge. |
-| `compact_parallelism` | `1` | How many merges run at once. |
+| `compact_parallelism` | `1` | How many groups of merges can run concurrently. Each group commits together. |
 | `vacuum` | `true` | Run background vacuum. See [Vacuum](#vacuum). |
 
-The storage backend is chosen from the location's scheme:
+Pivot records the database's table format in `_pivot_manifest.json`.
+Omit `table_format` to reuse the stored format. Older manifests without a
+format field identify Delta Lake databases. Requesting a different format
+fails on open and leaves the data unchanged. The shell equivalent is
+[`--table-format`](/docs/reference/cli/#flags).
+
+The location's scheme selects the storage backend.
 
 | Location | Backend |
 | --- | --- |
@@ -126,22 +138,27 @@ datastores:
 | `properties` | `{}` | Additional REST client properties, passed to the catalog client as written. |
 | `default` | `false` | Whether this is the [default datastore](#default-datastore). |
 
-Each catalog namespace appears as a schema. Table files are read from the
-locations the catalog reports, using the credentials the catalog vends (S3
-keys, or a GCS access token), or the [storage secret](#storage-credentials)
-whose scope covers the file when it vends none. Vended credentials are renewed
-at every [refresh](#refresh).
+Each top-level namespace in the Iceberg REST catalog appears as a schema
+in the datastore. Create new namespaces directly in the catalog.
+
+`CREATE TABLE` creates an Iceberg v3 table at a location the catalog
+assigns. The statement takes no `WITH` options. See
+[integer type mappings](/docs/reference/data-types/#integers-in-a-rest-catalog).
+
+Pivot reads table files from the locations the catalog reports. It uses
+credentials supplied by the catalog (S3 keys or a GCS access token) when
+available, and renews them at every [refresh](#refresh). Otherwise, it
+uses the [storage secret](#storage-credentials) whose scope covers the file.
 
 `INSERT` and `COPY` append to a catalog table: the rows are written as Parquet
 files under the table's data path, partitioned as the table's partition spec
 says (a transform such as `day(ts)` or `bucket(16, id)` is computed per row),
 and committed as one append snapshot through the catalog.
-[`DELETE`](/docs/reference/statements/delete/), which currently removes only
-whole files, commits one delete snapshot. A table is created and dropped
-through the catalog itself, and maintained by it: compaction, snapshot expiry
-and vacuum are the catalog's, not Pivot's. An `INSERT` into, or a `DELETE` from, a format
-version 1 table is refused; a `NULL` in a column the table declares `required`
-fails the statement.
+[`DELETE`](/docs/reference/statements/delete/) removes whole files and
+commits one delete snapshot. `INSERT`, `COPY`, and `DELETE` require format
+version 2 or 3. A `NULL` in a required column fails the write.
+`DROP TABLE` removes the catalog registration and leaves the data and
+metadata files in place.
 
 A table is served whatever types its columns have. Columns of the types
 Pivot does not read yet (`list`, `map`, `struct`, `binary`, `fixed`, `uuid`,
@@ -154,6 +171,10 @@ Row-level deletes are applied when they are format version 3 deletion vectors
 or Parquet position-delete files. A table carrying an equality-delete file, or
 a position-delete file in another format, is refused rather than read with the
 deleted rows present. A delete file that cannot be read fails the query.
+
+To run [`DELETE`](/docs/reference/statements/delete/#limitations) in Pivot,
+the current snapshot must be free of delete files, including deletion vectors
+and position-delete files.
 
 If the catalog becomes unreachable, the datastore keeps serving the tables it
 last loaded and retries on the next [refresh](#refresh).
@@ -346,7 +367,7 @@ secrets:
 Set exactly one of `token` and `credential`.
 
 :::caution[Protect files that hold secrets]
-S3 keys and session tokens, Iceberg tokens, and Iceberg credentials are
+S3 keys, Iceberg tokens, and Iceberg credentials are
 written in the file itself. Make the configuration file and the metastore file readable only by
 the user the server runs as.
 :::
@@ -374,40 +395,58 @@ the interval must stay shorter than their lifetime.
 
 ### Compaction
 
-Many small inserts leave many small Parquet files. Compaction rewrites them
-into files of about `compact_bytes`, and re-sorts files whose sort-key ranges
-overlap within a partition, so that queries read fewer files and skip more of
-them.
+Compaction merges small Parquet files into larger ones and re-sorts files
+with overlapping sort-key ranges within each partition. This reduces the
+number of files a query needs to open and helps it skip files that contain
+no matching rows.
 
-Files smaller than half of `compact_bytes` qualify for small-file compaction.
-With the defaults, each candidate is smaller than 512 MiB. A merge takes
-at least two files and at most 5 GiB of input.
+Pivot considers files smaller than half of `compact_bytes` to be small
+(under 512 MiB by default). Routine compaction merges neighboring small
+files of similar size within the same partition. Each merge requires at
+least `compact_min_files` files and cannot exceed `compact_merge_bytes`
+of input.
 
-Each merge holds its input rows in memory until its output is written. Raise
-`compact_parallelism` only on a server with memory to spare.
+The next compaction round starts 30 seconds after the previous one
+finishes. Changes made by other processes become visible after the next
+[refresh](#refresh).
 
-A compaction round goes through every table until none has anything left to
-merge, however long that takes, and the next round starts 30 seconds after it
-finishes. Each round first reloads the table it compacts from its log, so it
-sees new files as soon as they are committed, without waiting for the next
-[refresh](#refresh). A table another process creates in a shared datastore is
-compacted once a refresh has loaded it.
-
-To compact a table on demand, use [`COMPACT`](/docs/reference/statements/compact/).
+To compact a table manually, use [`COMPACT`](/docs/reference/statements/compact/).
+In `pivot open` or when `compact: false`, manual compaction uses the
+default settings.
 
 ### Vacuum
 
-Compaction, `DELETE`, `DROP TABLE`, and new commits leave files that the current
-version of a table no longer references. Vacuum deletes them once they are
-older than the table's retention window:
+Vacuum removes files and metadata that are no longer needed once their
+retention period has elapsed.
 
-| Files | Retention |
-| --- | --- |
-| Data files no longer referenced, including a dropped table's | 4 hours |
-| Log files made redundant by a checkpoint | 24 hours |
+The server runs vacuum every hour by default. You can also run
+[`VACUUM`](/docs/reference/statements/vacuum/) manually from the shell
+or server, even when `vacuum: false`.
 
-A query that is still reading an older version of a table keeps working for
-as long as that version's files are retained.
+| Storage | What vacuum removes | Default retention |
+| --- | --- | --- |
+| Iceberg | Expired snapshots, their unreferenced data files, and old metadata | 4 hours |
+| Delta Lake | Unreferenced and orphaned data files | 4 hours |
+| Delta Lake | Log files superseded by a checkpoint | 24 hours |
+| Dropped tables | Files in the table's directory | The table's retention period |
+
+Adopted files outside a dropped table's directory are preserved.
+
+#### Iceberg snapshot retention
+
+Iceberg's `history.expire.max-snapshot-age-ms` property controls snapshot
+retention. A snapshot becomes eligible for removal once the next snapshot
+is older than the retention period. The current snapshot is always preserved.
+
+- Set `gc.enabled=false` to disable snapshot expiration.
+- Pivot reports an error and leaves the table untouched if its snapshot
+  history is non-linear, including when it has additional branches or tags.
+- Files that were never referenced by the table's metadata are left untouched.
+
+Keep the retention period long enough for running queries to finish
+reading older table versions.
+
+For Iceberg REST catalogs (`kind: iceberg`), the catalog handles cleanup.
 
 ### Sharing a datastore between processes
 
@@ -417,7 +456,8 @@ datastore in a bucket. Each sees the others' commits at its next refresh.
 :::caution[Run maintenance in one process per datastore]
 Compaction and vacuum rewrite and delete files, so only one process should run
 them for a given datastore. Set `compact: false` and `vacuum: false` on the
-datastore in every other server. `pivot open` never runs them.
+datastore in every other server. `pivot open` runs neither task in the
+background. Coordinate manual `COMPACT` and `VACUUM` commands too.
 :::
 
 A local directory cannot be shared: only one process can open it at a time.
@@ -436,3 +476,4 @@ the files.
 - [System tables](/docs/reference/system-tables/): inspect datastores, tables, and files.
 - [`COMPACT`](/docs/reference/statements/compact/)
 - [Command-line interface](/docs/reference/cli/): open a single datastore in a shell.
+- [`VACUUM`](/docs/reference/statements/vacuum/)

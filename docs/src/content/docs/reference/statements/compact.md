@@ -29,6 +29,7 @@ further merges qualify under the normal compaction rules. These rules use
 file sizes, file counts, and the amount of overlap to decide when to merge.
 
 The datastore's compaction settings control output targets and concurrency.
+In `pivot open` or when `compact: false`, manual compaction uses the default settings.
 
 ## FINAL
 

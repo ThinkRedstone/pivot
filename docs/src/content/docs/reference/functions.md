@@ -9,8 +9,8 @@ restrictions. Function names are case-insensitive.
 ## Aggregate functions
 
 [Aggregate functions](/docs/reference/functions/aggregates/) combine rows into
-counts, sums, averages, and other summaries: `avg`, `count`, `first`, `min`,
-`max`, and `sum`.
+counts, sums, averages, and other summaries: `any_value`, `avg`, `count`,
+`first`, `min`, `max`, and `sum`.
 
 ## Window functions
 

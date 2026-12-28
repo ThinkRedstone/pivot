@@ -31,12 +31,16 @@ CREATE TABLE [IF NOT EXISTS] [[datastore.]schema.]table (
 
 ## Table name and columns
 
-Use `schema.table` or `datastore.schema.table` to choose a namespace. The
-schema must exist; create one with [CREATE SCHEMA](/docs/reference/statements/create-schema/).
+Use `schema.table` or `datastore.schema.table` to choose an existing schema.
 Unqualified names use the default datastore and schema.
 
 Each column has a name and a [data type](/docs/reference/data-types/).
 `IF NOT EXISTS` leaves an existing table in place.
+
+## Table options
+
+A managed database accepts one `WITH` option, [`with_pre_existing_parquets`](#adopt-existing-parquet-files).
+Iceberg REST catalogs reject `WITH` options.
 
 ## Partitioning
 
@@ -46,7 +50,8 @@ term is a column, or in an Iceberg table a transform of one:
 | Term | Partitions by |
 | --- | --- |
 | `column` | The column's value |
-| `year(ts)`, `month(ts)`, `day(ts)`, `hour(ts)` | The period a date or timestamp falls in |
+| `year(ts)`, `month(ts)`, `day(ts)` | The year, month, or day of a date or timestamp |
+| `hour(ts)` | The hour of a `TIMESTAMP` or `TIMESTAMPTZ`. A `DATE` has no hour. |
 | `bucket(n, column)` | A hash of the value, into `n` buckets |
 | `truncate(w, column)` | The value cut to width `w` |
 
@@ -55,9 +60,9 @@ CREATE TABLE daily_events (id BIGINT, region VARCHAR, ts TIMESTAMP)
 PARTITIONED BY (day(ts), region);
 ```
 
-[DELETE](/docs/reference/statements/delete/) can currently remove only whole
-files, which a condition on whole partitions always does, so partition by the
-period you retain data by.
+Use at most one time transform per source column. For whole-file deletes,
+choose a partition period that matches your deletion schedule. See
+[DELETE](/docs/reference/statements/delete/#conditions).
 
 ## Sorting
 
@@ -74,9 +79,10 @@ when its returned rows need a particular order.
 
 ## Adopt existing Parquet files
 
-The `with_pre_existing_parquets` option adopts Parquet files directly under a
-directory. It is the only option `WITH (...)` takes; any other is rejected.
-The declared schema must match those files.
+The `with_pre_existing_parquets` option adopts Parquet files directly under a directory. The declared schema
+must match the files. Only plain columns can partition an adopted table.
+For managed Iceberg tables, file statistics must show a single value for
+each partition column in each file.
 
 ```sql
 CREATE TABLE imported_events (id BIGINT, region VARCHAR, ts TIMESTAMP)

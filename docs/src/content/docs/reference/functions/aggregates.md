@@ -64,10 +64,13 @@ Returns a `BIGINT` count. `count(*)` counts input rows; `count(expression)`
 counts non-NULL values. `DISTINCT` counts distinct non-NULL values.
 
 ```sql
-SELECT count(*) AS rows, count(DISTINCT region) AS regions
+SELECT count(DISTINCT region) AS regions
 FROM (VALUES ('eu'), ('eu'), ('us')) AS input(region);
--- rows: 3, regions: 2
+-- 2
 ```
+
+Without `GROUP BY`, `count(DISTINCT expression)` must be the only aggregate
+in the query.
 
 `DISTINCT` is not supported by the other aggregates.
 

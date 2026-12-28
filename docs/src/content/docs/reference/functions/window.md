@@ -128,6 +128,9 @@ FROM scores
 QUALIFY row_number() OVER (PARTITION BY team ORDER BY score DESC) <= 3;
 ```
 
+Pivot can apply these filters while reading rows, reducing memory usage
+when other window functions do not require the discarded rows.
+
 ## Compatibility
 
 `lag` and `lead` do not take a default value or `IGNORE NULLS`. `sum` is the

@@ -55,7 +55,7 @@ One row per table in every datastore.
 | `name` | `VARCHAR` | The table's name. |
 | `id` | `VARCHAR` | The table's identifier. Stable for the table's lifetime, and what `system.columns` and `system.table_files` join on. |
 | `sorting_keys` | `VARCHAR` | The table's sort columns, comma-separated in order, or an empty string. |
-| `partition_key` | `VARCHAR` | The table's partition columns, comma-separated in order, or an empty string. |
+| `partition_key` | `VARCHAR` | Ordered partition expressions, or an empty string. For example, `day(ts),bucket(16, n),region`. Commas can appear inside a transform. |
 | `total_rows` | `BIGINT` | Rows in the table's committed files. |
 | `bytes` | `BIGINT` | Bytes the table's files occupy in storage. |
 | `bytes_uncompressed` | `BIGINT` | Bytes the table's data holds once decompressed. |
@@ -84,7 +84,7 @@ One row per column of every table.
 | `position` | `BIGINT` | The column's position in the table, counting from 0. |
 | `bytes` | `BIGINT` | Bytes the column occupies across the table's files. |
 | `bytes_uncompressed` | `BIGINT` | Bytes the column holds once decompressed. |
-| `is_partition_key` | `BOOLEAN` | Whether the column is one of the table's partition columns. |
+| `is_partition_key` | `BOOLEAN` | Whether the column is a partition key or the source of a partition transform. |
 | `is_sort_key` | `BOOLEAN` | Whether the column is one of the table's sort columns. |
 
 ```sql
@@ -104,8 +104,8 @@ transaction has written but not yet committed are not listed.
 | Column | Type | Description |
 | --- | --- | --- |
 | `table_id` | `VARCHAR` | The table's `system.tables.id`. |
-| `path` | `VARCHAR` | The file's path. Relative to the datastore's `data_path` for a pivotlake datastore; a full URI for an Iceberg datastore. |
-| `partition` | `VARCHAR` | The file's partition as comma-separated `column=value` pairs, or an empty string for an unpartitioned table. |
+| `path` | `VARCHAR` | Path relative to the **table directory** for managed Iceberg and Delta tables. A REST catalog reports a full URI. |
+| `partition` | `VARCHAR` | Partition field and value pairs, for example `ts_day=2024-02-29,n_bucket=14,region=east`. Empty for an unpartitioned table. |
 | `bytes` | `BIGINT` | The file's size in storage. |
 | `bytes_uncompressed` | `BIGINT` | Bytes the file's data holds once decompressed. |
 | `min_max_stats` | `VARIANT` | The minimum and maximum value of each column that records them, as an object keyed by column name, such as `{"id": {"min": 1, "max": 900}}`. An empty object when the file records none. |

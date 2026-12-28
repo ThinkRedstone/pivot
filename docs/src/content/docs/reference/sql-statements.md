@@ -7,15 +7,15 @@ Each command page includes examples, supported syntax, and usage notes.
 
 ## Queries
 
-- [SELECT](/docs/reference/statements/select/) - filter, join, aggregate, and sort rows.
+- [SELECT](/docs/reference/statements/select/) - filter, join, aggregate, sort, and combine queries with `UNION`.
 - [VALUES](/docs/reference/statements/values/) - construct rows from expressions.
-- [EXPLAIN](/docs/reference/statements/explain/) - inspect a query's physical plan.
+- [EXPLAIN](/docs/reference/statements/explain/) - inspect a plan or execute the statement with `EXPLAIN ANALYZE`.
 
 ## Writing data
 
 - [INSERT](/docs/reference/statements/insert/) - append values or query results.
 - [COPY](/docs/reference/statements/copy/) - stream text or Arrow IPC rows from a client.
-- [DELETE](/docs/reference/statements/delete/) - delete rows from a table.
+- [DELETE](/docs/reference/statements/delete/) - remove whole files from an Iceberg table.
 
 ## Schemas and tables
 
@@ -26,6 +26,7 @@ Each command page includes examples, supported syntax, and usage notes.
 ## Maintenance
 
 - [COMPACT](/docs/reference/statements/compact/) - merge and re-sort Parquet files.
+- [VACUUM](/docs/reference/statements/vacuum/) - clean up expired history in the current managed datastore.
 
 ## Users and sessions
 

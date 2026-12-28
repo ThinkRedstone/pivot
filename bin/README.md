@@ -1,8 +1,9 @@
 # pivot
 
 `pivot open` is an interactive, local Pivot SQL shell. It embeds the planner,
-catalog, pivotlake datastore, and dispatch workers in one process. It does not
-connect to a Pivot server and does not require `psql`.
+catalog, datastore, and dispatch workers in one process. It can also run
+[scripts](#scripts) without a terminal. Use `pivot server` to serve
+PostgreSQL clients.
 
 ## Running
 
@@ -30,8 +31,8 @@ physical memory such as `50%`. Pivot checks the budget against memory currently
 available before faulting in the pool, and exits with an error instead of
 risking an OOM kill when it does not fit.
 
-A query that needs more memory than the pool has fails unless the shell is given
-a directory to spill to:
+To let `GROUP BY` spill rows when the pool runs out of memory, provide
+a spill directory.
 
 ```sh
 pivot open ./pivot-data --spill-directory /var/tmp/pivot-spill
@@ -40,15 +41,32 @@ pivot open ./pivot-data --spill-directory /var/tmp/pivot-spill
 The directory has to be on a filesystem that takes direct IO, such as a local
 disk, and only one running shell or server can use it at a time.
 
-## Datastore directory
+## Datastore locations
 
-Every `pivot open` invocation requires the path of one local pivotlake datastore.
-The directory is created when it does not exist. Tables, schemas, and inserted
-data remain in that directory after `\q`, Ctrl+D, and subsequent invocations.
+Open one managed database in a local directory, in S3, or in Google Cloud
+Storage, or connect to an Iceberg REST catalog. A missing local directory is
+created automatically. Tables and data persist after exit.
+
+```sh
+pivot open ./warehouse --table-format delta
+pivot open s3://example-bucket/pivot/ --network-bandwidth 12.5gbit
+pivot open gs://example-bucket/pivot/
+pivot open --kind iceberg https://catalog.example.com/api --warehouse mywarehouse
+```
+
+New managed databases default to Iceberg. See the
+[CLI reference](../docs/src/content/docs/reference/cli.md) for credentials.
 
 Only one Pivot process may open a local datastore directory at a time. Pivot
 holds an exclusive lock on `.pivot.lock` for as long as the datastore is open
 and reports the lock owner's PID when another process tries to use it.
+
+## Scripts
+
+Use `-c` to run a command, `-f` to run a file, or `-f -` to read from
+standard input. Pivot stops at the first error. See the CLI reference for
+[examples](../docs/src/content/docs/reference/cli.md#running-scripts) and
+[exit codes](../docs/src/content/docs/reference/cli.md#exit-status).
 
 ## Interaction
 
@@ -58,11 +76,12 @@ statements execute in order and stop at the first error.
 Supported shell commands:
 
 ```text
-\q                 quit
-quit;              quit
-\timing            toggle statement timing
-\timing on|off     set statement timing
-\h, \help           show this help
+\copy t FROM 'data.tsv'   load a local file (use WITH (FORMAT arrow) for Arrow IPC)
+\q                        quit
+quit;                     quit
+\timing                   toggle statement timing
+\timing on|off            set statement timing
+\h, \help                 show this help
 ```
 
 Ctrl+C cancels a running statement. At the prompt it clears the current input
@@ -71,10 +90,10 @@ written to disk.
 
 Results use psql's aligned layout and are written directly to the terminal.
 
-Run `VACUUM;` to wait for one cleanup sweep of the current datastore. This works
-in `pivot open` and on servers with `vacuum: false`. It removes unreferenced data
-files, superseded log files, and dropped-table storage only after their retention
-windows have elapsed. Background vacuum remains configured separately.
+Managed databases support `COMPACT events FINAL;` and `VACUUM;` on
+demand in the shell and on a server with background work disabled.
+The shell runs no background maintenance. See
+[retention and cleanup](../docs/src/content/docs/reference/server/datastores.md#vacuum).
 
 ## Server
 
@@ -119,13 +138,10 @@ where `CREATE USER` lands.
 ```yaml
 memory: 32g                 # default 80%: that share of total RAM minus 4 GiB
 workers: 16                 # default: number of cores
-spill_directory: /var/lib/pivot/spill  # where queries short of memory spill; omitted means no spilling
+network_bandwidth: 750mbit      # default instance baseline or 5 Gbit/s
+spill_directory: /var/lib/pivot/spill  # enable GROUP BY spilling
 datastore_refresh_interval: 30s  # default 30s
 log: info                   # default; or debug, or per-target directives
-disk_cache:                 # cache S3 reads on local disk; omitted means no cache
-  dir: /var/cache/pivot     # required once the section is present
-  size: 64g                 # default 64g
-  max_objects: 65536        # default; one open file descriptor per cached object
 
 server:
   bind: 0.0.0.0:5432        # default 127.0.0.1:5432
@@ -160,26 +176,20 @@ server then has nowhere to write, and `CREATE USER` says so.
 
 The disk provider lives in the separate `metastore-disk` crate, which owns the
 `datastores`, `secrets` and `users` maps. At least one datastore is always
-required, including when serving one local directory. Exactly one datastore must set `default = true`; it
-becomes the current database (the target of unqualified table names). Every
-datastore is attached as a database of its own name, so a query reads any other
-one by qualifying it: `SELECT * FROM warm.main.tbl`. `kind` is the datastore
-implementation (`pivotlake` or `iceberg`); a pivotlake datastore's `table_format` (`iceberg`, the default, or
-`delta`) is the table format a new database is created in; the storage backend is inferred from `location` (a plain
-path is local, an `s3://` URI is S3, a `gs://` URI is Google Cloud Storage).
-Compaction is configured per pivotlake datastore with `compact`; an `iceberg`
-datastore takes no compaction keys, since Pivot does not compact the tables of
-a REST catalog. `compact_bytes` targets
-the compaction output size; files strictly below half that size are small-file
-candidates, while an individual row group may exceed the target.
-`compact_merge_bytes` caps the bytes the small files of one merge hold between
-them (by default 5 times `compact_bytes`; a merge writes as many files of
-`compact_bytes` as their rows fill), and
-`compact_min_files` sets the fewest small files one merge takes (2 by default).
-`compact_parallelism` limits concurrent, disjoint merge rewrites (1 by default);
-each merge in flight holds its decoded input rows in memory. Compaction is on by
-default and should run in only one process per datastore (set `compact: false`
-on the others):
+required, including when serving one local directory. Mark exactly one
+datastore with `default: true`. It becomes the current database for
+unqualified table names. To query another datastore, qualify the table
+name, for example `SELECT * FROM warm.main.tbl`.
+
+For `kind: pivotlake`, `table_format` selects Iceberg (the default) or
+Delta (`delta` or `deltalake`) when creating a database. Its `location`
+selects local storage (a plain path), S3 (`s3://`), or Google Cloud Storage
+(`gs://`). For `kind: iceberg`, set `uri` to the REST catalog endpoint.
+
+Run background compaction and vacuum in one process per managed datastore.
+Set `compact: false` and `vacuum: false` on the others. See the
+[datastore reference](../docs/src/content/docs/reference/server/datastores.md#compaction)
+for compaction settings.
 
 ```yaml
 datastores:

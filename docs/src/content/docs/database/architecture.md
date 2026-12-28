@@ -176,10 +176,20 @@ The catalog also exposes a read-only "virtual" [system tables datastore](/docs/r
 
 A datastore is a collection of schemas and tables exposed to Pivot through a common interface. Each configured datastore implementation handles table discovery, metadata, snapshots, and supported read and write operations for its underlying storage or table format.
 
-Pivot currently supports/exposes the following datastores:
-* Pivot - A collection of Delta Lake tables.
-* Iceberg - Tables stored using the Apache Iceberg table format.
-* System - Internal tables exposing information about the running Pivot instance.
+Pivot supports/exposes three kinds of datastore.
+
+- **pivotlake** stores Parquet files in a local directory or bucket.
+  When you create a database, you can choose Iceberg v3 (the default)
+  or Delta Lake as the underlying table format for all tables in that
+  database. Existing databases retain their format.
+- **Iceberg REST catalogs** (`iceberg`) supply namespaces, table locations,
+  and metadata. Pivot can read, create, drop, and write eligible tables.
+  The catalog owns maintenance.
+- **System tables** (`system`) expose read-only information about the
+  running instance.
+
+See [datastore capabilities](/docs/reference/server/datastores/#datastores)
+for supported writes and configuration.
 
 A server can expose multiple datastores, with tables addressed as `datastore.schema.table`.
 
@@ -209,12 +219,14 @@ These include:
 - Secrets - credentials for accessing object storage, scoped to the locations they apply to. Multiple datastores can use the same secret.
 - Users - which users are authored to access pivot, and how do they authenticate.
 
-Thanks to the separation of datastores and metastore, different instances / deployments of pivot might access different /overlapping datastores with different permission models and with different configurations:
+Instances with different metastores can share a database. In this example,
+the shell and server both open `analytics`, a managed Delta Lake database.
+The server also connects to an Iceberg REST catalog called `lake`.
 
 <figure class="arch-figure">
 <svg viewBox="0 0 920 496" role="img" aria-labelledby="deployments-title deployments-desc">
 <title id="deployments-title">Two Pivot instances with different metastores share one datastore</title>
-<desc id="deployments-desc">Object storage holds two datastores: analytics, a pivotlake datastore, and lake, an Iceberg datastore. A Pivot shell started with pivot open on the analytics location uses an ephemeral metastore and reads and writes only analytics. A Pivot server started with pivot server and a metastore from pivot.yaml reads and writes analytics, reads lake, and serves SQL clients such as the analyst user over the Postgres wire.</desc>
+<desc id="deployments-desc">A shell and a server share a managed database called analytics. This example uses Delta Lake. The server also reads and writes tables through the lake Iceberg REST catalog and serves SQL clients over the PostgreSQL wire protocol.</desc>
 <defs>
 <marker id="deployments-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
 <path d="M0,0 L10,5 L0,10 z" class="arch-arrowhead" />
@@ -228,14 +240,14 @@ Thanks to the separation of datastores and metastore, different instances / depl
 <rect x="65" y="81" width="390" height="24" class="arch-strip" />
 <line x1="65" y1="105" x2="455" y2="105" class="arch-rule" />
 <text x="76" y="98" class="arch-label">analytics</text>
-<text x="444" y="98" text-anchor="end" class="arch-tiny">Pivot · Delta Lake format</text>
+<text x="444" y="98" text-anchor="end" class="arch-tiny">Managed · Delta Lake example</text>
 <text x="76" y="124" class="arch-tiny">s3://company-data/pivot/</text>
-<text x="76" y="142" class="arch-tiny">pivot manifest + delta log + parquet</text>
+<text x="76" y="142" class="arch-tiny">Pivot manifest + Delta log + Parquet</text>
 <rect x="480" y="80" width="376" height="76" rx="3" class="arch-inner" />
 <rect x="481" y="81" width="374" height="24" class="arch-strip" />
 <line x1="481" y1="105" x2="855" y2="105" class="arch-rule" />
 <text x="492" y="98" class="arch-label">lake</text>
-<text x="844" y="98" text-anchor="end" class="arch-tiny">Iceberg</text>
+<text x="844" y="98" text-anchor="end" class="arch-tiny">Iceberg REST catalog</text>
 <text x="492" y="124" class="arch-tiny">s3://lakehouse/warehouse/</text>
 <text x="492" y="142" class="arch-tiny">metadata + manifests + parquet</text>
 <line x1="182" y1="258" x2="182" y2="158" class="arch-line" marker-end="url(#deployments-arrow)" />
@@ -244,7 +256,7 @@ Thanks to the separation of datastores and metastore, different instances / depl
 <path d="M380,222 V160" class="arch-line" marker-end="url(#deployments-arrow)" />
 <text x="394" y="210" class="arch-muted">read + write</text>
 <path d="M668,222 V160" class="arch-line" marker-end="url(#deployments-arrow)" />
-<text x="682" y="210" class="arch-muted">read</text>
+<text x="682" y="210" class="arch-muted">read + write</text>
 <rect x="40" y="260" width="310" height="92" rx="3" class="arch-panel" />
 <text x="64" y="290" class="arch-title">Pivot shell</text>
 <rect x="226" y="271" width="100" height="26" rx="2" class="arch-inner" />

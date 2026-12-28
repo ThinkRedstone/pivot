@@ -3,14 +3,14 @@ title: "Command-line interface"
 description: The pivot executable's commands, flags, environment variables, and SQL shell.
 ---
 
-Pivot ships as a single executable, `pivot`. It either opens one datastore
-in an interactive SQL shell, or runs the PostgreSQL-compatible server.
+The `pivot` executable runs an interactive SQL shell, executes scripts,
+or serves databases over the PostgreSQL wire protocol.
 
 ## Usage
 
 ```sh
-pivot open [--kind pivotlake] [--memory <SIZE>] [--workers <COUNT>] [--spill-directory <DIRECTORY>] <DIRECTORY | URI>
-pivot open --kind iceberg [--warehouse <WAREHOUSE>] [--memory <SIZE>] [--workers <COUNT>] [--spill-directory <DIRECTORY>] <CATALOG_URI>
+pivot open [--kind pivotlake] [--table-format <FORMAT>] [OPTIONS] <DIRECTORY | URI>
+pivot open --kind iceberg [--warehouse <WAREHOUSE>] [OPTIONS] <CATALOG_URI>
 pivot server --config <FILE>
 pivot --help
 pivot --version
@@ -18,14 +18,14 @@ pivot --version
 
 | Command | Description |
 | --- | --- |
-| [`pivot open`](#pivot-open) | Open one datastore in an interactive SQL shell. The datastore runs inside the shell's process, with no server. |
+| [`pivot open`](#pivot-open) | Open one datastore in an [interactive SQL shell](#sql-shell) or run a [script](#running-scripts). |
 | [`pivot server`](#pivot-server) | Run the server in the foreground, serving every configured datastore to PostgreSQL clients. |
 
 Every command accepts `--help`, which prints its flags.
 
 ## `pivot open`
 
-Opens a single datastore and starts the [SQL shell](#sql-shell) over it.
+Open a single datastore.
 
 ### Flags
 
@@ -33,6 +33,10 @@ Opens a single datastore and starts the [SQL shell](#sql-shell) over it.
 | --- | --- |
 | `<DATASTORE_LOCATION>` | **Required.** Where the datastore is: a local directory or object-store URI for `--kind pivotlake`, or the REST catalog's `http(s)` base URI for `--kind iceberg`. See [Datastore locations](#datastore-locations). |
 | `--kind <KIND>` | The datastore implementation, `pivotlake` (also accepted as `pivot`) or `iceberg`.<br />**Default:** `pivotlake` |
+| `--table-format <FORMAT>` | Format for a new `pivotlake` database. Defaults to `iceberg`. Use `delta` or `deltalake` for Delta Lake. Invalid with `--kind iceberg`. |
+| `-c, --command <COMMAND>` | Run SQL or a backslash command. Repeatable. |
+| `-f, --file <FILE>` | Read SQL and backslash commands from a file, or use `-f -` for standard input. Repeatable. |
+| `--network-bandwidth <RATE>` | Limit remote reads, for example `12.5gbit` or `750mbit`. Uses the detected instance baseline when available, otherwise 5 Gbit/s. |
 | `--warehouse <WAREHOUSE>` | The warehouse to serve, for an Iceberg catalog that serves several. Only valid with `--kind iceberg`. |
 | `--memory <SIZE>` | The buffer-pool budget, as a size such as `8g` or a share of memory such as `50%`. See [Memory budget](#memory-budget).<br />**Default:** `80%` |
 | `--workers <COUNT>` | The number of worker threads that execute queries. Must be at least 1.<br />**Default:** the number of available cores |
@@ -51,11 +55,7 @@ Opens a single datastore and starts the [SQL shell](#sql-shell) over it.
 A local directory is created if it does not exist. Object-store credentials
 come from the [environment](#object-store-credentials).
 
-An Iceberg catalog's tables are read and appended to with `INSERT`; tables
-are created and dropped through the catalog itself. Each catalog namespace
-appears as a schema. Table files are read from and written to wherever the
-catalog says they are, using the credentials the catalog vends, or the
-[object-store variables](#object-store-credentials) when it vends none.
+See [datastore capabilities](/docs/reference/server/datastores/#datastores).
 
 :::caution[One process per local datastore]
 A local datastore can be open in only one process at a time. The process
@@ -70,9 +70,32 @@ The shell reloads its tables every 30 seconds, so data that another process
 commits to a shared datastore, or a table added to an Iceberg catalog,
 becomes visible without restarting the shell.
 
-The shell never compacts or vacuums a datastore. Table maintenance belongs to
-the one process that owns the datastore, normally a `pivot server`. See
-[Datastores](/docs/reference/server/datastores/).
+The shell runs no background compaction or vacuum. Run
+[`COMPACT`](/docs/reference/statements/compact/) or
+[`VACUUM`](/docs/reference/statements/vacuum/) manually on a managed
+database.
+
+### Running scripts
+
+`-c` and `-f` run in argument order in one session. Each input can contain
+SQL and [shell commands](#shell-commands). Separate SQL statements with
+semicolons. The last statement of each input can omit its final semicolon.
+
+Read a SQL script from standard input with `-f -`.
+
+```sh
+pivot open ./example -f - < script.sql
+```
+
+Run a single command with `-c`.
+
+```sh
+pivot open ./example -c 'SELECT 1'
+```
+
+Pivot stops at the first error and returns a nonzero [exit status](#exit-status).
+Earlier successful writes
+[stay committed](/docs/reference/statements/transactions/).
 
 ### Examples
 
@@ -162,12 +185,11 @@ psql -h 127.0.0.1 -p 5432 -U pivot
 
 ## SQL shell
 
-`pivot open` starts an interactive shell. It requires a terminal, and does
-not read SQL piped into stdin.
+`pivot open` starts an interactive shell. It requires a terminal.
 
 ```text
 $ pivot open ./pivot-data
-pivot shell (0.1.0)
+pivot shell (<version>)
 Type "\help" for help.
 pivot=> CREATE TABLE events (id BIGINT, name TEXT);
 CREATE TABLE
@@ -327,9 +349,10 @@ does not open when there are none, or when its URI is not `https://`.
 
 | Status | Meaning |
 | --- | --- |
-| `0` | The command finished normally: the shell was quit, or the server shut down after a signal. Statements that fail inside the shell do not change the exit status. |
-| `1` | The command failed, for example because the datastore could not be opened or the configuration file is invalid. The error is printed to stderr as `pivot: <message>`. |
-| `2` | The command line is invalid, such as an unknown flag or a missing argument. |
+| `0` | Scripts succeeded, the user quit, or the server shut down normally. Errors at an interactive prompt do not change a normal exit. |
+| `1` | Input, I/O, configuration or server error. Examples include an unreadable script, a prompt without a terminal, or combining `--kind iceberg` with `--table-format`. |
+| `2` | Argument parsing failed (for example, an unknown flag), or `pivot open` failed to open the datastore. |
+| `3` | SQL or backslash command failed in scripted input. |
 
 ## Known limitations
 
@@ -337,8 +360,6 @@ does not open when there are none, or when its URI is not `https://`.
   [`\copy`](#loading-a-file) to load a local file instead.
 - The shell serves exactly one datastore. To query several datastores
   together, configure them in a `pivot server`.
-- The shell runs only interactively. It does not execute SQL from a file or
-  from stdin.
 
 ## See also
 

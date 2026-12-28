@@ -39,15 +39,15 @@ Omit `WHERE` to delete every row, even on an unpartitioned table.
 
 ## Conditions
 
-Each file belongs to one partition, so conditions on partition columns
-that select whole partitions always work. Combine them with `AND`, `OR`,
-or `NOT`.
+Conditions on partition columns can select whole files. Combine comparisons
+with `AND`, `OR`, or `NOT`.
 
-| `PARTITIONED BY` expression | Conditions that select whole partitions |
+| `PARTITIONED BY` expression | Conditions |
 | --- | --- |
-| `column` | Comparisons with constants, `IN`, `BETWEEN`, `IS NULL`, `IS NOT NULL` |
-| `year(ts)`, `month(ts)`, `day(ts)`, `hour(ts)` | Ranges that start and end on period boundaries, `IS NULL`, `IS NOT NULL` |
-| `bucket(n, column)`, `truncate(w, column)` | `IS NULL`, `IS NOT NULL` only |
+| `column` | Comparisons with constants, short `IN` lists, `BETWEEN`, or null checks |
+| `year(ts)`, `month(ts)`, `day(ts)`, `hour(ts)` | Ranges aligned with period boundaries, or null checks |
+| `bucket(n, column)` | Null checks |
+| `truncate(w, column)` | Null checks, ranges, or matching prefixes, such as `name LIKE 'a%'` with `truncate(1, name)` |
 
 With `day(ts)`, either of these conditions selects all events on January 1, 2026.
 
@@ -89,12 +89,9 @@ catalog, the catalog controls when snapshots expire.
 ## Limitations
 
 `DELETE` is not supported on Iceberg format version 1 tables, tables with
-delete files or deletion vectors, or Delta Lake tables. New `pivotlake`
-datastores use Iceberg. Those created before Iceberg became the default
-use Delta Lake.
+delete files or deletion vectors, or Delta Lake tables.
 
 - `FLOAT` and `DOUBLE` columns support only `IS NULL` and `IS NOT NULL`.
-  File metadata does not say whether a column contains `NaN`.
 - Pivot rejects conditions that compute a value from a column, such as
   `length(region) = 2`. Casts between `DATE`, `TIMESTAMP`, and
   `TIMESTAMPTZ` are allowed.

@@ -35,8 +35,13 @@ planner.
 
 ## EXPLAIN ANALYZE
 
+:::caution[EXPLAIN ANALYZE commits writes]
+Successful writes and schema changes persist even after `ROLLBACK`.
+Use plain `EXPLAIN` to inspect a write without applying it.
+:::
+
 `EXPLAIN ANALYZE` runs the query to its end, discards its rows, and returns
-the same plan with measurements:
+the same plan with measurements.
 
 ```sql
 EXPLAIN ANALYZE
@@ -64,10 +69,10 @@ Each plan node is followed by:
 The lines under a node, indented further than the node's inputs, appear only
 when they apply:
 
-- `http`, `disk cache` and `disk`: the node's IO over HTTP, from the on-disk
-  cache, and on the local filesystem. Each gives the number of operations, the
-  bytes transferred, and the time the operations were in flight. Operations
-  overlap, so that time can exceed the execution time.
+- `http` and `disk` report the node's I/O over HTTP and on the local
+  filesystem. Each gives the number of operations, the bytes transferred,
+  and the time the operations were in flight. Operations overlap, so that
+  time can exceed the execution time.
 - For a scan: how many data files the table holds and how many the scan
   selected, the rest being ruled out by the query's filters through the
   files' partitions and column bounds; how many row groups the selected files

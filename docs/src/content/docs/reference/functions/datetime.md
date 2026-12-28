@@ -5,8 +5,10 @@ sidebar:
   order: 3
 ---
 
-Pivot's `TIMESTAMP` is timezone-free and uses microsecond precision. Normalize
-timezone-sensitive input before loading it.
+`TIMESTAMP` stores a date and time without a time zone. `TIMESTAMPTZ`
+accounts for time zone offsets and displays values in UTC. Both use
+microsecond precision. See
+[date and time types](/docs/reference/data-types/#dates-times-and-intervals).
 
 | Function | Result |
 | --- | --- |
@@ -23,15 +25,12 @@ timezone-sensitive input before loading it.
 now()
 ```
 
-Takes no arguments. Returns a timezone-free `TIMESTAMP` fixed for the duration
-of the statement.
+Returns the statement's start time as `TIMESTAMP WITH TIME ZONE`
+(`TIMESTAMPTZ`). Every call in the same statement returns the same value.
 
 ```sql
 SELECT now() AS statement_time;
 ```
-
-`now()` returns the time the statement started, not the time the function is
-evaluated.
 
 ## date_trunc
 
@@ -76,11 +75,10 @@ either bucketed from a `TIMESTAMPTZ` origin yields a `TIMESTAMPTZ`. On a
 Day and time buckets are aligned to Monday 2000-01-03 00:00:00, so 7-day
 buckets start on Mondays. Month buckets are aligned to 2000-01-01.
 
-The optional third argument, also a constant, moves that alignment. An
-`origin` date or timestamp is an instant a bucket starts at, and cannot be
-infinite. An `offset`
-interval shifts every bucket by that much; it must be made of days and time
-for a day or time width, and of whole months for a month width.
+The optional third argument, also a constant, moves that alignment.
+`origin` sets the start of a bucket and must be a finite date or timestamp.
+An `offset` interval shifts every bucket by the same amount. Use only days
+and time for a day or time width, and only whole months for a month width.
 
 ```sql
 SELECT time_bucket(INTERVAL '1 hour', ts, INTERVAL '10 minutes') AS bucket

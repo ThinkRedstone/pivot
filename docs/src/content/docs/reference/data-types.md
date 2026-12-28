@@ -44,6 +44,20 @@ CREATE TABLE measurements (
 
 `HUGEINT` is available in expressions and results, including integer sums, but cannot be declared as a stored column. See [arithmetic](/docs/reference/functions/arithmetic/) and [aggregate functions](/docs/reference/functions/aggregates/).
 
+### Integers in a REST catalog
+
+When you create a table in a `kind: iceberg` datastore, Pivot maps integer
+columns to Iceberg's signed types. Check the resulting types in
+[`system.columns`](/docs/reference/system-tables/#systemcolumns).
+
+| Declared type | REST catalog column |
+| --- | --- |
+| `TINYINT`, `SMALLINT`, `UTINYINT`, `USMALLINT` | `INTEGER` |
+| `UINTEGER` | `BIGINT` |
+| `UBIGINT` | Rejected. Use `DECIMAL(20, 0)` for the full unsigned range. |
+
+A managed Iceberg database (`kind: pivotlake`) preserves these integer types.
+
 ## Text
 
 | SQL type | Description | Column | Expression |
@@ -58,9 +72,11 @@ See [string and regular expression functions](/docs/reference/functions/strings/
 | --- | --- | :---: | :---: |
 | `DATE` | Calendar date without a time. | ✓ | ✓ |
 | `TIMESTAMP` | Timezone-free timestamp at microsecond resolution. | ✓ | ✓ |
+| `TIMESTAMP WITH TIME ZONE` | Timestamp at microsecond resolution, displayed in UTC. `TIMESTAMPTZ` is an alias. | ✓ | ✓ |
 | `INTERVAL` | Months, days, and sub-day time used in temporal expressions. | - | ✓ |
 
-`TIMESTAMP WITH TIME ZONE` and its `TIMESTAMPTZ` alias are not supported. Use `TIMESTAMP` and normalize timezone-sensitive input before loading it.
+`TIMESTAMP` stores a date and time without a time zone. `TIMESTAMPTZ`
+accounts for time zone offsets and displays values in UTC.
 
 See [date functions](/docs/reference/functions/datetime/) and [interval arithmetic](/docs/reference/functions/arithmetic/#date-and-time-arithmetic) for supported operations.
 

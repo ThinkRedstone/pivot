@@ -12,8 +12,12 @@
 # Dispatch worker threads. Defaults to the machine's core count.
 # workers: 16
 
-# Directory that a query needing more memory than the buffer pool has spills
-# rows to. Leave it out and nothing is spilled: such a query fails instead.
+# Remote read rate in decimal bits per second. Without an override Pivot
+# uses the detected instance baseline or, if unknown, 5 Gbit/s.
+# network_bandwidth: 750mbit
+
+# A GROUP BY that exceeds the buffer pool can spill rows to this directory.
+# Without it the query fails when memory runs out.
 # Spill files are opened with direct IO, so put the directory on a local disk
 # (tmpfs before Linux 6.6 and some overlay and network filesystems refuse
 # direct IO). The server creates it if needed, checks at startup that a spill
@@ -57,13 +61,16 @@ datastores:
   default:
     kind: pivotlake
     location: /var/lib/pivot/datastores/default
+    # New managed databases default to Iceberg. Select delta (or deltalake)
+    # when creating a Delta database. A conflicting format fails on reopen.
+    # table_format: iceberg
     default: true
 
   # Other entries are attached as databases and can be queried with three-part
   # names such as `warm.main.events`. A pivotlake datastore compacts itself by
-  # default; run compaction in only one process per datastore (set
-  # `compact: false` on the others). An `iceberg` datastore takes no `compact*`
-  # keys: Pivot does not compact the tables of a REST catalog.
+  # default. Run maintenance in one process per datastore. Set `compact: false`
+  # and `vacuum: false` on the others. A REST catalog (`kind: iceberg`) manages
+  # its own tables and takes no table_format or maintenance settings.
   warm:
     kind: pivotlake
     location: s3://example-bucket/warm/

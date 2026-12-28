@@ -12,6 +12,8 @@ specific to Pivot.
 Read data with [SELECT](/docs/reference/statements/select/), write rows with
 [INSERT](/docs/reference/statements/insert/) or [COPY](/docs/reference/statements/copy/),
 and define tables with [CREATE TABLE](/docs/reference/statements/create-table/).
+Maintain managed databases with [COMPACT](/docs/reference/statements/compact/)
+and [VACUUM](/docs/reference/statements/vacuum/).
 
 [Browse all statements →](/docs/reference/sql-statements/)
 
@@ -42,7 +44,7 @@ Read catalog, file, and memory metadata through the read-only tables of the
 ## Beyond SQL
 
 - [CLI reference](/docs/reference/cli/) - `pivot open`, `pivot server`, and shell commands.
-- [Configuration file](/docs/reference/configuration/) - every key of the server's YAML file, with
+- [Configuration file](/docs/reference/configuration/) - server YAML settings, with
   sub-pages for [datastores and storage credentials](/docs/reference/server/datastores/) and
   [users and authentication](/docs/reference/server/authentication/).
 

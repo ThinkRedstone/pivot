@@ -29,10 +29,10 @@ create it there; otherwise Pivot uses the default datastore.
 
 ## Additional example
 
-Given a datastore named `lake`:
+Given a managed datastore named `analytics_db`, create a schema in it.
 
 ```sql
-CREATE SCHEMA IF NOT EXISTS lake.analytics;
+CREATE SCHEMA IF NOT EXISTS analytics_db.analytics;
 ```
 
 ## Limitations

@@ -5,10 +5,12 @@ sidebar:
   order: 8
 ---
 
-`DROP TABLE` removes a table from the catalog immediately. With `vacuum: true`,
-a running server deletes its stored files on the next hourly
-[vacuum sweep](/docs/reference/server/datastores/#maintenance) after retention
-expires (four hours by default). The standalone shell does not run vacuum.
+`DROP TABLE` removes a table from the catalog immediately.
+
+For a managed table, the next [vacuum sweep](/docs/reference/statements/vacuum/)
+after the retention period deletes its files. For an Iceberg REST table,
+Pivot unregisters the table and leaves its data and metadata files in storage.
+The catalog administrator is responsible for arranging cleanup.
 
 ## Example
 

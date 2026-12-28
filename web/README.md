@@ -11,9 +11,9 @@ running and how its buffer pool is used.
 - A client running `COPY` streams along its line towards the server, with the
   rate it is sending at.
 
-**Tables** lists the server's tables. Opening one shows its data files in two
-panes, because the server's compacter treats a partition's files in two
-different ways by their size.
+**Tables** shows data files by partition. The [small-file pane](#small-files)
+estimates potential merges. The [large-file pane](#large-files) shows
+overlap between sort-key ranges.
 
 **Query** runs a statement on the server and shows its result: an editor, a
 list of the server's tables that each open with their first hundred rows, and
@@ -36,6 +36,11 @@ any statement the backend's user may, so the backend listens on localhost
 unless told otherwise.
 
 ## Analyzing a statement
+
+**Analyze runs the statement.** Successful writes and schema changes
+persist, even after `ROLLBACK`. Use plain
+[`EXPLAIN`](../docs/src/content/docs/reference/statements/explain.md)
+to inspect a write without applying it.
 
 With the Analyze switch on, the backend runs the statement with the server's
 live stats (`SET live_stats_interval_ms = 100` on the query session): the
@@ -66,7 +71,7 @@ average over the section afterwards. The shares add up to a little under
 100%, the rest being the time that belongs to no operator. An
 operator that reads files has a second line: the directory of the files (for
 a table scan, the table's), how many of the table's files the scan reads, how
-much it read over HTTP, from the server's disk cache and from local disk, and
+much it read over HTTP and from local disk, and
 how many row groups it fetched, found in memory or pruned, out of how many the
 files it reads hold. The row groups pruned are those the statement's planning
 ruled out by their statistics and those a dynamic filter or a dictionary
@@ -130,26 +135,24 @@ were busy.
 
 ## Small files
 
-Files below half the target size (`compact_bytes`) are merged for their size
-alone, whatever keys they hold: files are taken in order until they total the
-merge target, and that group is one merge. A pile short of the target may
-still merge once it holds `compact_min_files` files.
+The dashboard estimates **merges ready** from file sizes. It uses the same
+settings for every datastore, and its selection rules differ from the
+[server's compaction rules](../docs/src/content/docs/reference/server/datastores.md#compaction).
+The server can merge files even when the dashboard shows zero.
 
-The pane draws that pile: each file a block as wide as its share of the merge
-target, a full track for every merge that is ready, and one more for the
-files still waiting, with how far they are from both thresholds. Only file
-sizes go into this, so `src/compaction.ts` applies the server's own rule
-(`datastore-pivotlake/src/compact`) and the count of merges ready is what a
-routine round would start.
+| Dashboard flag | Environment variable | Default |
+| --- | --- | --- |
+| `--compact-bytes` | `PIVOT_COMPACT_BYTES` | 1 GiB |
+| `--compact-min-files` | `PIVOT_COMPACT_MIN_FILES` | 100 |
 
-The server does not report a datastore's compaction settings, so the backend
-accepts `--compact-bytes` (default 1 GiB) and `--compact-min-files` (default 100).
+Ignore merge estimates for Iceberg REST catalogs, which manage their own
+maintenance.
 
 ## Large files
 
-Files at least half the target size are merged for their layout: a group of
-files of a sorted table whose keys all interleave is rewritten in key order
-into files that do not overlap.
+For files at least half the target size, Pivot can reduce overlap by
+rewriting groups of sorted files in key order. Ranges may still overlap
+after compaction.
 
 The pane draws the files in the table's sort order: each file a bar from
 where its first row falls to where its last does. Two bars one above the
@@ -246,6 +249,7 @@ shows no clients, rather than the last ones it read.
 ## Develop
 
 Requires Node 22.12 or newer and the Rust toolchain the repository pins.
+Start the backend and page in separate terminals, each from `web/`.
 
 ```sh
 # The backend, on 127.0.0.1:5175, reading the pivot server on 127.0.0.1:5432.
@@ -307,7 +311,7 @@ published version gets a `web-v<version>` git tag.
   after the statement finished.
 - `src/serverConnections.ts`, `src/serverMemory.ts`, `src/tables.ts`: the
   page's side of those requests.
-- `src/compaction.ts`: which small files a compaction round would merge.
+- `src/compaction.ts` estimates small-file merges for the Tables page.
 - `src/keyScale.ts`: placing a column's bounds along a line.
 - `src/sortOrderLine.ts`: the table's sort order as one line, its sections,
   and where a file lies on it.

@@ -29,6 +29,7 @@ SELECT [DISTINCT] expression [AS alias] [, ...]
 [GROUP BY expression [, ...]]
 [HAVING condition]
 [QUALIFY condition]
+[UNION [ALL] [BY NAME] query]
 [ORDER BY expression [ASC | DESC] [, ...]]
 [LIMIT count]
 [OFFSET count];
@@ -50,11 +51,26 @@ Tables can be qualified as `datastore.schema.table`. An unqualified table
 name uses the default datastore and schema. System tables use two-part names,
 such as `system.tables`.
 
-Use `COALESCE` to return the first non-null argument in each row. When
-all arguments are null, the result is `NULL`.
+Use `COALESCE` to return the first non-null argument in each row. Pivot evaluates
+later arguments only as needed. When all arguments are null, the result is `NULL`.
 
 ```sql
 SELECT coalesce(nickname, name, 'Guest') AS display_name FROM customers;
+```
+
+## Combining queries
+
+`UNION` combines the rows from two queries and removes duplicates.
+Use `UNION ALL` to keep every row.
+
+By default, Pivot matches columns by position, so both queries must return
+the same number of columns. Add `BY NAME` to match columns by name and
+fill missing columns with `NULL`.
+
+```sql
+SELECT 1 AS id, 'Oslo' AS city
+UNION ALL BY NAME
+SELECT 2 AS id, 42 AS score;
 ```
 
 ## Unnesting a list
