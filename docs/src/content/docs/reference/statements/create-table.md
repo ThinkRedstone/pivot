@@ -90,8 +90,10 @@ creation.
 
 ## Limitations
 
-Temporary tables, constraints, `CREATE OR REPLACE TABLE`, and
-`CREATE TABLE ... AS SELECT` are not supported.
+Temporary tables, constraints, `DEFAULT` values, generated columns,
+`CREATE OR REPLACE TABLE`, and `CREATE TABLE ... AS SELECT` are not supported.
+A statement that declares a constraint, such as `NOT NULL` or `PRIMARY KEY`, is
+refused.
 
 ## Related
 

@@ -1118,6 +1118,14 @@ BridgeLogicalType lo_create_column_type(const LogicalOperator &op, size_t index)
 	return bridge_logical_type(col.Type());
 }
 
+bool lo_create_column_has_default(const LogicalOperator &op, size_t index) {
+	return create_table_info(op).columns.GetColumn(duckdb::LogicalIndex(index)).HasDefaultValue();
+}
+
+bool lo_create_column_is_generated(const LogicalOperator &op, size_t index) {
+	return create_table_info(op).columns.GetColumn(duckdb::LogicalIndex(index)).Generated();
+}
+
 static string create_table_option_to_string(duckdb::ParsedExpression &expr) {
 	if (expr.GetExpressionClass() == duckdb::ExpressionClass::CONSTANT) {
 		auto &literal = expr.Cast<duckdb::ConstantExpression>().GetLiteral();
@@ -1234,7 +1242,11 @@ bool lo_create_has_query(const LogicalOperator &op) {
 }
 
 size_t lo_create_constraint_count(const LogicalOperator &op) {
-	return as<duckdb::LogicalCreateTable>(op).info->constraints.size();
+	return create_table_info(op).constraints.size();
+}
+
+rust::String lo_create_constraint(const LogicalOperator &op, size_t index) {
+	return rust::String::lossy(create_table_info(op).constraints[index]->ToString());
 }
 
 // ---- Set / Reset ----

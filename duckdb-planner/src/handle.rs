@@ -1044,6 +1044,28 @@ impl<'plan> CreateTable<'plan> {
             .collect()
     }
 
+    /// The names of the columns declared with a `DEFAULT` value.
+    pub fn columns_with_default(self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for i in 0..ffi::lo_create_column_count(self.raw)? {
+            if ffi::lo_create_column_has_default(self.raw, i)? {
+                names.push(ffi::lo_create_column_name(self.raw, i)?);
+            }
+        }
+        Ok(names)
+    }
+
+    /// The names of the columns declared `GENERATED ALWAYS AS (...)`.
+    pub fn generated_columns(self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for i in 0..ffi::lo_create_column_count(self.raw)? {
+            if ffi::lo_create_column_is_generated(self.raw, i)? {
+                names.push(ffi::lo_create_column_name(self.raw, i)?);
+            }
+        }
+        Ok(names)
+    }
+
     pub fn options(self) -> Result<Vec<(String, String)>> {
         (0..ffi::lo_create_option_count(self.raw)?)
             .map(|i| {
@@ -1091,8 +1113,13 @@ impl<'plan> CreateTable<'plan> {
         Ok(ffi::lo_create_has_query(self.raw)?)
     }
 
-    pub fn constraint_count(self) -> Result<usize> {
-        Ok(ffi::lo_create_constraint_count(self.raw)?)
+    /// The table's constraints as SQL, such as `NOT NULL` or `CHECK((id > 0))`,
+    /// a column's own among them. The binder adds a `NOT NULL` for every column
+    /// of a `PRIMARY KEY`, after the constraints the statement wrote.
+    pub fn constraints(self) -> Result<Vec<String>> {
+        (0..ffi::lo_create_constraint_count(self.raw)?)
+            .map(|i| Ok(ffi::lo_create_constraint(self.raw, i)?))
+            .collect()
     }
 }
 

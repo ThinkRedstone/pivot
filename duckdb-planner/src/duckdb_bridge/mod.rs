@@ -421,6 +421,8 @@ pub mod ffi {
         fn lo_create_column_count(op: &LogicalOperator) -> Result<usize>;
         fn lo_create_column_name(op: &LogicalOperator, index: usize) -> Result<String>;
         fn lo_create_column_type(op: &LogicalOperator, index: usize) -> Result<BridgeLogicalType>;
+        fn lo_create_column_has_default(op: &LogicalOperator, index: usize) -> Result<bool>;
+        fn lo_create_column_is_generated(op: &LogicalOperator, index: usize) -> Result<bool>;
         fn lo_create_option_count(op: &LogicalOperator) -> Result<usize>;
         fn lo_create_option_key(op: &LogicalOperator, index: usize) -> Result<String>;
         fn lo_create_option_value(op: &LogicalOperator, index: usize) -> Result<String>;
@@ -433,6 +435,8 @@ pub mod ffi {
         fn lo_create_temporary(op: &LogicalOperator) -> Result<bool>;
         fn lo_create_has_query(op: &LogicalOperator) -> Result<bool>;
         fn lo_create_constraint_count(op: &LogicalOperator) -> Result<usize>;
+        /// The constraint at `index` as SQL, such as `PRIMARY KEY(id)`.
+        fn lo_create_constraint(op: &LogicalOperator, index: usize) -> Result<String>;
 
         // ---- CreateSchema ----
         fn lo_create_schema_name(op: &LogicalOperator) -> Result<String>;

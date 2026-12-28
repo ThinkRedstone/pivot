@@ -12,7 +12,12 @@ pub struct CreateTable {
     pub or_replace: bool,
     pub temporary: bool,
     pub has_query: bool,
-    pub constraint_count: usize,
+    /// The constraints as SQL, such as `NOT NULL` or `PRIMARY KEY(id)`.
+    pub constraints: Vec<String>,
+    /// The names of the columns declared with a `DEFAULT` value.
+    pub columns_with_default: Vec<String>,
+    /// The names of the columns declared `GENERATED ALWAYS AS (...)`.
+    pub generated_columns: Vec<String>,
 }
 
 impl fmt::Display for CreateTable {
@@ -64,10 +69,16 @@ impl CreateTable {
         if self.has_query {
             return Err(Error::UnsupportedCreateTableAs);
         }
-        if self.constraint_count != 0 {
-            return Err(Error::UnsupportedCreateTableConstraints(
-                self.constraint_count,
-            ));
+        // The binder lists a primary key ahead of the NOT NULL it adds for it,
+        // so the first constraint is always one the statement wrote.
+        if let Some(constraint) = self.constraints.first() {
+            return Err(Error::UnsupportedCreateTableConstraint(constraint.clone()));
+        }
+        if let Some(column) = self.columns_with_default.first() {
+            return Err(Error::UnsupportedCreateTableDefault(column.clone()));
+        }
+        if let Some(column) = self.generated_columns.first() {
+            return Err(Error::UnsupportedCreateTableGeneratedColumn(column.clone()));
         }
 
         // Resolve the create against the datastore the statement named (routing,

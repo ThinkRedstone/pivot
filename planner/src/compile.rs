@@ -152,8 +152,12 @@ pub enum Error {
     UnsupportedTemporaryCreateTable,
     #[error("CREATE TABLE AS SELECT is not supported yet")]
     UnsupportedCreateTableAs,
-    #[error("CREATE TABLE with constraints is not supported yet ({0} constraint(s))")]
-    UnsupportedCreateTableConstraints(usize),
+    #[error("CREATE TABLE does not support constraints yet: remove `{0}`")]
+    UnsupportedCreateTableConstraint(String),
+    #[error("CREATE TABLE does not support DEFAULT values yet: column `{0}` has one")]
+    UnsupportedCreateTableDefault(String),
+    #[error("CREATE TABLE does not support generated columns yet: column `{0}` is one")]
+    UnsupportedCreateTableGeneratedColumn(String),
     #[error("CREATE TABLE nodes should not have input operators")]
     UnexpectedCreateTableInputs,
     #[error("compiling table scan: {0}")]

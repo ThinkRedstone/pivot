@@ -812,7 +812,9 @@ impl CreateTable {
             or_replace: view.or_replace()?,
             temporary: view.temporary()?,
             has_query: view.has_query()?,
-            constraint_count: view.constraint_count()?,
+            constraints: view.constraints()?,
+            columns_with_default: view.columns_with_default()?,
+            generated_columns: view.generated_columns()?,
         })
     }
 }

@@ -1978,6 +1978,67 @@ fn create_table_passes_with_options_to_catalog() {
     );
 }
 
+#[rstest]
+#[case::not_null("id BIGINT NOT NULL", "NOT NULL")]
+#[case::primary_key("id BIGINT PRIMARY KEY", "PRIMARY KEY(id)")]
+#[case::table_primary_key("id BIGINT, PRIMARY KEY (id)", "PRIMARY KEY(id)")]
+#[case::unique("id BIGINT UNIQUE", "UNIQUE(id)")]
+#[case::check("id BIGINT CHECK (id > 0)", "CHECK((id > 0))")]
+#[case::default("id BIGINT DEFAULT 7", "`id`")]
+#[case::generated("id BIGINT, next_id BIGINT GENERATED ALWAYS AS (id + 1)", "`next_id`")]
+fn create_table_refuses_what_it_would_not_enforce(
+    #[case] columns: &str,
+    #[case] named_in_error: &str,
+) {
+    let dispatch = Dispatch::spin_up(1, 32, None);
+    let catalog = RecordingCatalog::default();
+    let mut planner = Planner::from_datastore_names(
+        vec![DEFAULT_DATASTORE_NAME.to_string()],
+        DEFAULT_DATASTORE_NAME.to_string(),
+    )
+    .expect("planner context");
+    let transaction = catalog.begin_transaction();
+
+    let error = planner
+        .plan(
+            &format!("CREATE TABLE created_table ({columns})"),
+            transaction.clone(),
+        )
+        .unwrap()
+        .compile(dispatch.dispatcher(), transaction.as_ref())
+        .err()
+        .expect("the statement was expected to be refused")
+        .to_string();
+
+    assert!(error.contains(named_in_error), "{error}");
+    assert!(catalog.created_tables.lock().unwrap().is_empty());
+}
+
+#[test]
+fn create_table_accepts_a_column_declared_nullable() {
+    let dispatch = Dispatch::spin_up(1, 32, None);
+    let catalog = RecordingCatalog::default();
+    let mut planner = Planner::from_datastore_names(
+        vec![DEFAULT_DATASTORE_NAME.to_string()],
+        DEFAULT_DATASTORE_NAME.to_string(),
+    )
+    .expect("planner context");
+    let transaction = catalog.begin_transaction();
+
+    planner
+        .plan(
+            "CREATE TABLE created_table (id BIGINT NULL)",
+            transaction.clone(),
+        )
+        .unwrap()
+        .compile(dispatch.dispatcher(), transaction.as_ref())
+        .unwrap()
+        .collect()
+        .unwrap();
+
+    assert_eq!(catalog.created_tables.lock().unwrap().len(), 1);
+}
+
 // A grouped aggregate mixing string MIN(s), COUNT(*) and COUNT(DISTINCT) over a
 // string group key, behind LIKE/<> filters, ordered by the count. Exercises the
 // two-level COUNT(DISTINCT) lowering with a string group key (row-encoded inner

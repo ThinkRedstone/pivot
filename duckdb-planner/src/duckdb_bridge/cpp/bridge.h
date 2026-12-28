@@ -221,6 +221,8 @@ bool lo_explain_is_analyze(const LogicalOperator &op);
 size_t lo_create_column_count(const LogicalOperator &op);
 rust::String lo_create_column_name(const LogicalOperator &op, size_t index);
 BridgeLogicalType lo_create_column_type(const LogicalOperator &op, size_t index);
+bool lo_create_column_has_default(const LogicalOperator &op, size_t index);
+bool lo_create_column_is_generated(const LogicalOperator &op, size_t index);
 size_t lo_create_option_count(const LogicalOperator &op);
 rust::String lo_create_option_key(const LogicalOperator &op, size_t index);
 rust::String lo_create_option_value(const LogicalOperator &op, size_t index);
@@ -233,6 +235,7 @@ bool lo_create_or_replace(const LogicalOperator &op);
 bool lo_create_temporary(const LogicalOperator &op);
 bool lo_create_has_query(const LogicalOperator &op);
 size_t lo_create_constraint_count(const LogicalOperator &op);
+rust::String lo_create_constraint(const LogicalOperator &op, size_t index);
 
 // ---- Set / Reset ----
 rust::String lo_set_name(const LogicalOperator &op);
