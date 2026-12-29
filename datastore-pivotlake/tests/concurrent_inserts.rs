@@ -21,11 +21,12 @@ use planner::types::Type;
 
 const TABLE: &str = "events";
 
-/// Eight INSERT dataflows run at once here, each pinning ring slots for the file
-/// it writes, so the buffer count is well above the suite's usual default; the
-/// extra space avoids heavy eviction churn while all eight are active.
+/// The tests of this file share one pool and run at the same time, so up to 17
+/// INSERT dataflows are active at once: eight in each of two tests and one in
+/// the third. Each pins about four ring slots for the file it writes, and all
+/// of them can land on one NUMA node, which has only its share of the buffers.
 fn dispatcher() -> DataFlowDispatcher {
-    shared_dispatcher(4, 128)
+    shared_dispatcher(4, 256)
 }
 
 /// A datastore holding one empty `events (id Int64)` table, created the way the

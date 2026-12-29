@@ -1526,6 +1526,8 @@ mod tests {
     };
     use crate::memory::cache::{CacheKey, DecompressedPageMeta, RingCache};
     use crate::memory::{init_test_free_pool, memory_ctx};
+    #[cfg(target_os = "linux")]
+    use std::collections::HashSet;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2413,7 +2415,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn short_deadline_requester() -> IORequester {
         let mut requester = IORequester::default();
-        let timeout = Duration::from_millis(200);
+        // The wait for a PUT's answer does not grow with its retries, so a
+        // server on a busy host has to fit one answer in this.
+        let timeout = Duration::from_secs(2);
         requester.force_step_deadline_bounds(timeout, timeout);
         requester
     }
@@ -2983,11 +2987,20 @@ mod tests {
         const LARGE_RANGE_BYTES: usize = 1024 * 1024;
 
         fn steady_transfer(socket: &mut TcpStream) -> std::io::Result<()> {
+            transfer_in_chunks(socket, Duration::from_millis(100))
+        }
+
+        /// Send a large range in eight chunks, pausing for `chunk_interval`
+        /// before each.
+        fn transfer_in_chunks(
+            socket: &mut TcpStream,
+            chunk_interval: Duration,
+        ) -> std::io::Result<()> {
             const CHUNKS: usize = 8;
             send_headers(socket, LARGE_RANGE_BYTES)?;
             let chunk = vec![0; LARGE_RANGE_BYTES / CHUNKS];
             for _ in 0..CHUNKS {
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(chunk_interval);
                 socket.write_all(&chunk)?;
             }
             Ok(())
@@ -3154,14 +3167,16 @@ mod tests {
         fn warmup_allows_a_long_transfer_while_the_socket_makes_progress() {
             init_test_free_pool(4);
             let mut requester = IORequester::default();
-            let budget = Duration::from_millis(300);
-            requester.force_step_deadline_bounds(budget, budget);
+            let read_budget = Duration::from_secs(2);
+            requester.force_step_deadline_bounds(read_budget, read_budget);
 
             let retries = get_retries(
                 &mut requester,
                 LARGE_RANGE_BYTES,
                 Duration::ZERO,
-                steady_transfer,
+                // The eight chunks together outlast the budget of one read,
+                // and each arrives well within it.
+                |socket| transfer_in_chunks(socket, Duration::from_millis(300)),
             );
 
             assert_eq!(retries, 0);
@@ -3392,13 +3407,14 @@ mod tests {
     /// Spawn a name server that answers a question about a host's IPv4
     /// addresses with `addresses` and one about its IPv6 addresses with
     /// none, after treating the first questions as `first_questions` says.
-    /// Returns where it listens and a channel that receives once per
-    /// question asked.
+    /// Returns where it listens and a channel that receives the id of each
+    /// question asked. A question asked again for want of an answer keeps its
+    /// id, and every new lookup's questions get ids of their own.
     #[cfg(target_os = "linux")]
     fn spawn_name_server(
         addresses: Vec<std::net::Ipv4Addr>,
         first_questions: FirstQuestions,
-    ) -> (std::net::SocketAddr, mpsc::Receiver<()>) {
+    ) -> (std::net::SocketAddr, mpsc::Receiver<u16>) {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let listening_at = socket.local_addr().unwrap();
         let (asked_sender, asked_receiver) = mpsc::channel();
@@ -3408,7 +3424,7 @@ mod tests {
             for question_number in 0..usize::MAX {
                 let (len, asker) = socket.recv_from(&mut question).unwrap();
                 // The test may have stopped listening for questions.
-                let _ = asked_sender.send(());
+                let _ = asked_sender.send(u16::from_be_bytes([question[0], question[1]]));
                 // The asked name ends at its first zero byte, and the record
                 // type and the class follow it.
                 let name_end = 12 + question[12..len].iter().position(|&b| b == 0).unwrap();
@@ -3440,6 +3456,18 @@ mod tests {
         });
 
         (listening_at, asked_receiver)
+    }
+
+    /// The first question to reach the name server that is not among
+    /// `earlier_questions`, or `None` once it hears nothing for `quiet_time`.
+    #[cfg(target_os = "linux")]
+    fn wait_for_new_question(
+        asked: &mpsc::Receiver<u16>,
+        earlier_questions: &HashSet<u16>,
+        quiet_time: Duration,
+    ) -> Option<u16> {
+        std::iter::from_fn(|| asked.recv_timeout(quiet_time).ok())
+            .find(|question| !earlier_questions.contains(question))
     }
 
     /// The object `/obj` of a store reached by the host name `host`.
@@ -3599,13 +3627,15 @@ mod tests {
         requester.force_refresh_intervals(Duration::from_millis(50), Duration::from_secs(30));
         let loc = named_remote_loc("aged.store.test", spawn_server(1));
         fetch(&mut requester, &loc, 0, 4096);
-        let asked_by_the_fetch = asked.try_iter().count();
+        let asked_by_the_fetch: HashSet<u16> = asked.try_iter().collect();
         thread::sleep(Duration::from_millis(60));
 
         requester.refresh_dns_address_book().unwrap();
 
-        asked.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(asked_by_the_fetch, 2);
+        let asked_again =
+            wait_for_new_question(&asked, &asked_by_the_fetch, Duration::from_secs(5));
+        assert_eq!(asked_by_the_fetch.len(), 2);
+        assert!(asked_again.is_some());
     }
 
     /// A pass over the address book asks nothing about a host whose answer's
@@ -3623,13 +3653,14 @@ mod tests {
         requester.force_refresh_intervals(Duration::from_secs(30), Duration::from_secs(30));
         let loc = named_remote_loc("recent.store.test", spawn_server(1));
         fetch(&mut requester, &loc, 0, 4096);
-        let asked_by_the_fetch = asked.try_iter().count();
+        let asked_by_the_fetch: HashSet<u16> = asked.try_iter().collect();
 
         requester.refresh_dns_address_book().unwrap();
 
-        let asked_again = asked.recv_timeout(Duration::from_millis(100));
-        assert_eq!(asked_by_the_fetch, 2);
-        assert_eq!(asked_again, Err(mpsc::RecvTimeoutError::Timeout));
+        let asked_again =
+            wait_for_new_question(&asked, &asked_by_the_fetch, Duration::from_millis(100));
+        assert_eq!(asked_by_the_fetch.len(), 2);
+        assert_eq!(asked_again, None);
     }
 
     /// Hold `requester`'s remote reads to a receive allowance that, as of
