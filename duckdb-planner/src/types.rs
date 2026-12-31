@@ -1,6 +1,6 @@
+use crate::Error;
 use crate::duckdb_bridge::duckdb_types::LogicalTypeId;
 use crate::duckdb_bridge::ffi;
-use crate::Error;
 use cxx::UniquePtr;
 use std::fmt;
 
